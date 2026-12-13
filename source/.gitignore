@@ -1,0 +1,24 @@
+# 构建产物
+/build/
+/installer/target/
+/installer/*.exe
+/proof/.lake/
+
+# 编辑器与工具
+.vs/
+.vscode/
+*.user
+*.pdb
+*.ilk
+*.obj
+
+# 文档编译中间产物
+/tex/manual/*.aux
+/tex/manual/*.log
+/tex/manual/*.out
+/tex/manual/*.toc
+/tex/manual/*.lof
+/tex/manual/*.lot
+/tex/manual/*.xdv
+/tex/manual/*.pdf
+/tex/manual/chapters/*.aux
