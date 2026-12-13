@@ -1,0 +1,158 @@
+{
+  "_comment": "WinShell installer (dark egui). Verified by gui-design/scripts/check.ps1; measured numbers are mirrored in installer/DESIGN.md.",
+  "pairs": [
+    {
+      "fg": "#e6e9ee",
+      "bg": "#16181c",
+      "use": "body"
+    },
+    {
+      "fg": "#e6e9ee",
+      "bg": "#1e2126",
+      "use": "body"
+    },
+    {
+      "fg": "#e6e9ee",
+      "bg": "#23272e",
+      "use": "body"
+    },
+    {
+      "fg": "#e6e9ee",
+      "bg": "#2a2f37",
+      "use": "body"
+    },
+    {
+      "fg": "#a7afba",
+      "bg": "#16181c",
+      "use": "body"
+    },
+    {
+      "fg": "#a7afba",
+      "bg": "#1e2126",
+      "use": "body"
+    },
+    {
+      "fg": "#a7afba",
+      "bg": "#23272e",
+      "use": "body"
+    },
+    {
+      "fg": "#8a93a1",
+      "bg": "#16181c",
+      "use": "body"
+    },
+    {
+      "fg": "#8a93a1",
+      "bg": "#1e2126",
+      "use": "body"
+    },
+    {
+      "fg": "#8a93a1",
+      "bg": "#23272e",
+      "use": "body"
+    },
+    {
+      "fg": "#ffffff",
+      "bg": "#2f6feb",
+      "use": "body"
+    },
+    {
+      "fg": "#3fb950",
+      "bg": "#16181c",
+      "use": "body"
+    },
+    {
+      "fg": "#3fb950",
+      "bg": "#1e2126",
+      "use": "body"
+    },
+    {
+      "fg": "#3fb950",
+      "bg": "#17251b",
+      "use": "body"
+    },
+    {
+      "fg": "#f85149",
+      "bg": "#16181c",
+      "use": "body"
+    },
+    {
+      "fg": "#f85149",
+      "bg": "#1e2126",
+      "use": "body"
+    },
+    {
+      "fg": "#f85149",
+      "bg": "#2a1a1b",
+      "use": "body"
+    },
+    {
+      "fg": "#d29922",
+      "bg": "#16181c",
+      "use": "body"
+    },
+    {
+      "fg": "#d29922",
+      "bg": "#2a2314",
+      "use": "body"
+    },
+    {
+      "fg": "#e6e9ee",
+      "bg": "#2a2314",
+      "use": "body"
+    },
+    {
+      "fg": "#e6e9ee",
+      "bg": "#2a1a1b",
+      "use": "body"
+    },
+    {
+      "fg": "#e6e9ee",
+      "bg": "#17251b",
+      "use": "body"
+    },
+    {
+      "fg": "#6a7482",
+      "bg": "#16181c",
+      "use": "graphic"
+    },
+    {
+      "fg": "#6a7482",
+      "bg": "#1e2126",
+      "use": "graphic"
+    },
+    {
+      "fg": "#2f6feb",
+      "bg": "#16181c",
+      "use": "graphic"
+    },
+    {
+      "fg": "#2f6feb",
+      "bg": "#1e2126",
+      "use": "graphic"
+    },
+    {
+      "fg": "#6a7482",
+      "bg": "#23272e",
+      "use": "graphic"
+    }
+  ],
+  "spacing": [
+    2,
+    4,
+    8,
+    12,
+    16,
+    24,
+    32,
+    48
+  ],
+  "fontSize": [
+    11,
+    12,
+    13,
+    15,
+    18,
+    24
+  ]
+}
