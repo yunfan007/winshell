@@ -1,4 +1,7 @@
-#requires -Version 7.0
+﻿# 说明：这里故意不写 #requires -Version 7.0。双击 .ps1 时 Windows 往往用
+# PowerShell 5.1 启动；#requires 会在任何代码执行前直接拒绝运行，导致看起来
+# “所有组件都编译不了”。参数解析完成后如果发现版本过低，脚本会自己用 pwsh 7
+# 重新启动，这样菜单、-All 和 -Only 在两种启动方式下行为一致。
 <#
 .SYNOPSIS
     WinShell 交互式构建中心。
@@ -46,6 +49,24 @@ param(
 
     [switch]$NoPause
 )
+
+# Windows PowerShell 5.1 能解析本脚本，但没有这里需要的控制台与路径行为。
+# 保留参数并转交给 pwsh 7，而不是让用户记住必须从“PowerShell 7”图标启动。
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
+    if (-not $pwsh) {
+        throw 'Build Center 需要 PowerShell 7（pwsh）。请安装 PowerShell 7 后重试。'
+    }
+
+    $forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
+    if ($All) { $forward += '-All' }
+    if ($Only) { $forward += @('-Only', ($Only -join ',')) }
+    if ($Config) { $forward += @('-Config', $Config) }
+    if ($NoPause) { $forward += '-NoPause' }
+
+    & $pwsh.Source @forward
+    exit $LASTEXITCODE
+}
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -433,7 +454,9 @@ function Invoke-InstallerBuild {
 
 function Clear-TexAux {
     if (-not (Test-Path -LiteralPath $script:ManualDir)) { return }
-    $patterns = @('*.aux', '*.log', '*.out', '*.toc', '*.lof', '*.lot', '*.xdv', '*.synctex.gz')
+    # 连源目录里的 PDF 一起清掉：最终产物只留在 ..\build，避免源码树里出现
+    # 第二份可能过期的说明书。
+    $patterns = @('*.aux', '*.log', '*.out', '*.toc', '*.lof', '*.lot', '*.xdv', '*.synctex.gz', 'winshell-manual.pdf')
     foreach ($pattern in $patterns) {
         Get-ChildItem -LiteralPath $script:ManualDir -Filter $pattern -File -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
@@ -494,9 +517,38 @@ function Invoke-ManualBuild {
     return New-StepResult -Name '说明书' -State 'ok' -Detail $distPdf
 }
 
+function Test-LeanToolchainAvailable {
+    <#
+      elan 的 lake/lean 只是 shim：工具链没装时，lake build 会先去下载
+      lean4-*.tar.zst。离线或公司网络会在这里超时，看起来像“证明编译失败”，
+      实际只是本机没有工具链。这里只检查已安装工具链，不触发下载。
+    #>
+    $elan = Get-Command elan -ErrorAction SilentlyContinue
+    if ($elan) {
+        $list = & $elan.Source toolchain list 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $text = ($list | Out-String)
+            if ($text -match 'no installed toolchains') { return $false }
+            return $true
+        }
+    }
+
+    # 没有 elan 命令时，看默认工具链目录；有独立 Lean 安装的情况不拦，
+    # 让 lake 自己尝试。
+    $toolchainDir = Join-Path $env:USERPROFILE '.elan\toolchains'
+    if (Test-Path -LiteralPath $toolchainDir) {
+        $toolchains = Get-ChildItem -LiteralPath $toolchainDir -Directory -ErrorAction SilentlyContinue
+        if ($toolchains.Count -eq 0) { return $false }
+    }
+    return $true
+}
+
 function Invoke-ProofBuild {
     if (-not (Test-CommandExists 'lake')) {
         return New-StepResult -Name 'Lean 证明' -State 'skip' -Detail '未找到 lake，跳过'
+    }
+    if (-not (Test-LeanToolchainAvailable)) {
+        return New-StepResult -Name 'Lean 证明' -State 'skip' -Detail '本机未安装 Lean 工具链；首次构建需联网下载，已跳过'
     }
 
     $lakefile = Join-Path $script:ProofDir 'lakefile.toml'
