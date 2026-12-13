@@ -26,6 +26,7 @@
  * ==========================================================================*/
 #include "shell.h"
 #include "elevate.h"
+#include <aclapi.h>
 
 static HANDLE g_pipe = INVALID_HANDLE_VALUE;
 static unsigned g_logon_error = 0;
@@ -72,9 +73,41 @@ static int process_runs_as_system(HANDLE process) {
     return is_system;
 }
 
+/* Fallback for a SYSTEM daemon: a normal user is usually allowed to query the
+   pipe, but not to open the daemon process with PROCESS_QUERY_LIMITED_INFORMATION.
+   In that case inspect the pipe's owner SID instead.  A non-elevated process
+   cannot create a kernel object owned by LocalSystem, so this still rejects a
+   squatter while accepting the real service. */
+static int pipe_owner_is_system(HANDLE pipe) {
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    PSID owner = NULL;
+    if (GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                        &owner, NULL, NULL, NULL, &descriptor) != ERROR_SUCCESS)
+        return 0;
+    int is_system = 0;
+    if (owner) {
+        SID_IDENTIFIER_AUTHORITY nt = { SECURITY_NT_AUTHORITY };
+        PSID system_sid = NULL;
+        if (AllocateAndInitializeSid(&nt, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0,
+                                     0, 0, 0, 0, &system_sid)) {
+            is_system = EqualSid(owner, system_sid);
+            FreeSid(system_sid);
+        }
+    }
+    LocalFree(descriptor);
+    return is_system;
+}
+
 /* The pipe server must be either the installed daemon (SYSTEM) or, in a dev
    tree, the winshelld.exe sitting beside this very executable. */
 static int server_is_trusted(HANDLE pipe) {
+    /* A LocalSystem-owned pipe is the installed service.  Checking the owner
+       first also covers the common case where a normal user is allowed to
+       open the pipe but Windows denies both GetNamedPipeServerProcessId and
+       OpenProcess on the SYSTEM process.  An unprivileged squatter cannot
+       create a kernel object owned by LocalSystem. */
+    if (pipe_owner_is_system(pipe)) return 1;
+
     ULONG server_pid = 0;
     if (!GetNamedPipeServerProcessId(pipe, &server_pid)) return 0; /* remote */
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, server_pid);
@@ -123,6 +156,13 @@ int ws_elevate_connect(void) {
         }
         if (!server_is_trusted(pipe)) {
             CloseHandle(pipe);
+            /* Another instance (for example a stale daemon from a previous
+               install) may own an earlier pipe instance.  Retry briefly so a
+               trusted instance still has a chance to accept the connection. */
+            if (attempt + 1 < 5) {
+                Sleep(50);
+                continue;
+            }
             return -2; /* something squatted the name; refuse to talk */
         }
         g_pipe = pipe;

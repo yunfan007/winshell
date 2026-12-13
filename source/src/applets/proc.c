@@ -58,6 +58,10 @@ int applet_ps(int argc, char **argv) {
     int want = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        /* BSD 风格 `ps aux` / `ps -aux` 在 Linux 教程里极常见，虽然字段
+           语义与 System V 的 `ps -ef` 不同，这里接受它并列出全部进程，
+           避免直接报 “no such process selector”。 */
+        if (strcmp(a, "aux") == 0 || strcmp(a, "-aux") == 0) continue;
         if (a[0] != '-') {
             errf("ps: %s: no such process selector\n", a);
             return 1;

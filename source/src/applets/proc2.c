@@ -87,7 +87,7 @@ typedef struct fentry {
 } fentry;
 
 enum { FN_AND = 1, FN_OR, FN_NOT, FN_PRED };
-enum { FP_NAME, FP_INAME, FP_PATH, FP_TYPE, FP_EMPTY, FP_SIZE, FP_NEWER, FP_EXEC };
+enum { FP_NAME, FP_INAME, FP_PATH, FP_TYPE, FP_EMPTY, FP_SIZE, FP_NEWER, FP_MTIME, FP_EXEC };
 
 typedef struct fnode {
     int kind;
@@ -96,6 +96,8 @@ typedef struct fnode {
     int type;
     long long size_ref;
     int size_op; /* '=' '>' '<' */
+    long long mtime_days;
+    int mtime_op; /* '=' '>' '<'：对应 -mtime n / +n / -n */
     unsigned long long newer_ft;
     struct fnode *left, *right;
     strvec *args; /* -exec 的命令模板，{} 为占位符 */
@@ -298,6 +300,16 @@ static int fnode_eval(const fnode *n, const fentry *e, findopts *o) {    if (!n)
         if (n->size_op == '<') return e->size < n->size_ref;
         return e->size == n->size_ref;
     case FP_NEWER: return e->mtime > n->newer_ft;
+    case FP_MTIME: {
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        unsigned long long nowft = ((unsigned long long)now.dwHighDateTime << 32) | now.dwLowDateTime;
+        /* FILETIME 是 100ns；天数向下取整，与 GNU find 的“完整 24 小时”一致 */
+        long long age = (long long)((nowft > e->mtime ? nowft - e->mtime : 0) / 864000000000ULL);
+        if (n->mtime_op == '>') return age > n->mtime_days;
+        if (n->mtime_op == '<') return age < n->mtime_days;
+        return age == n->mtime_days;
+    }
     case FP_EXEC:
         if (n->plus) {
             sv_push(&o->batch, e->full);
@@ -321,7 +333,8 @@ static int f_is_primary_start(const char *t) {
     return strcmp(t, "(") == 0 || strcmp(t, "!") == 0 || strcmp(t, "-not") == 0 ||
            strcmp(t, "-name") == 0 || strcmp(t, "-iname") == 0 || strcmp(t, "-path") == 0 ||
            strcmp(t, "-type") == 0 || strcmp(t, "-empty") == 0 || strcmp(t, "-size") == 0 ||
-           strcmp(t, "-newer") == 0 || strcmp(t, "-exec") == 0 || strcmp(t, "-execdir") == 0;
+           strcmp(t, "-newer") == 0 || strcmp(t, "-mtime") == 0 || strcmp(t, "-exec") == 0 ||
+           strcmp(t, "-execdir") == 0;
 }
 
 static fnode *fparse_or(fparse *c);
@@ -427,6 +440,21 @@ static fnode *fparse_primary(fparse *c) {
             v++;
         }
         n->size_ref = atoll(v);
+        c->pos += 2;
+        return n;
+    }
+    if (strcmp(t, "-mtime") == 0) {
+        n->pred = FP_MTIME;
+        if (c->pos + 1 >= c->ntok) {
+            c->err = 1;
+            fnode_free(n);
+            return NULL;
+        }
+        const char *v = c->tok[c->pos + 1];
+        n->mtime_op = '=';
+        if (*v == '+') { n->mtime_op = '>'; v++; }
+        else if (*v == '-') { n->mtime_op = '<'; v++; }
+        n->mtime_days = atoll(v);
         c->pos += 2;
         return n;
     }

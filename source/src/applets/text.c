@@ -156,7 +156,7 @@ static long tail_num(const char *v) {
  */
 int applet_tail(int argc, char **argv) {
     long nlines = 10, nbytes = -1;
-    int quiet = 0, verbose = 0, from_start = 0, bytes_from_start = 0;
+    int quiet = 0, verbose = 0, from_start = 0, bytes_from_start = 0, follow = 0;
     int i = 1;
     for (; i < argc; i++) {
         if (argv[i][0] != '-' || !argv[i][1]) break;
@@ -208,7 +208,7 @@ int applet_tail(int argc, char **argv) {
             switch (*p) {
             case 'q': quiet = 1; break;
             case 'v': verbose = 1; break;
-            case 'f': break;
+            case 'f': follow = 1; break;
             default:
                 errf("tail: invalid option -- '%c'\n", *p);
                 return 1;
@@ -229,7 +229,7 @@ int applet_tail(int argc, char **argv) {
         strbuf sb;
         sb_init(&sb);
         fs_read_all(h, &sb);
-        if (h != ws_io->in) fs_close(h);
+        if (h != ws_io->in && !follow) fs_close(h);
         if ((nfiles > 1 || verbose) && !quiet) outf("==> %s <==\n", path);
         if (nbytes >= 0 && bytes_from_start) {
             /* tail -c +N：从第 N 个字节开始（1 基），与 GNU 一致 */
@@ -260,6 +260,34 @@ int applet_tail(int argc, char **argv) {
                 }
             }
             if (k < sb.len) io_write(ws_io, 0, sb.data + k, sb.len - k);
+        }
+        if (follow && h != ws_io->in) {
+            io_flush(ws_io); /* 先把已有末尾推给调用方，否则管道/文件看不到头几行 */
+            /* GNU tail -f：先输出已有末尾，再轮询文件增长。使用 Share 模式
+               打开的文件在写入方追加时能看到新字节；文件被截断则从头再来。 */
+            LARGE_INTEGER pos;
+            pos.QuadPart = (LONGLONG)sb.len;
+            SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
+            while (!ws_cancel_requested() && !ws_pipe_broken()) {
+                Sleep(200);
+                LARGE_INTEGER size;
+                if (!GetFileSizeEx(h, &size)) break;
+                if (size.QuadPart < pos.QuadPart) {
+                    pos.QuadPart = 0;
+                    SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
+                }
+                if (size.QuadPart <= pos.QuadPart) continue;
+                char chunk[65536];
+                DWORD want = (DWORD)((size.QuadPart - pos.QuadPart) < (LONGLONG)sizeof(chunk)
+                                         ? (size.QuadPart - pos.QuadPart)
+                                         : (LONGLONG)sizeof(chunk));
+                DWORD got = 0;
+                if (!ReadFile(h, chunk, want, &got, NULL) || got == 0) break;
+                io_write(ws_io, 0, chunk, got);
+                io_flush(ws_io);
+                pos.QuadPart += got;
+            }
+            fs_close(h);
         }
         sb_free(&sb);
         i++;
@@ -471,6 +499,7 @@ int applet_wc(int argc, char **argv) {
 typedef struct {
     int ignore_case, invert, count, line_no, files_with, files_without, recursive, extended,
         fixed, quiet, word, line_regex, only, no_name, with_name, before, after, max;
+    int follow; /* -R：递归时跟随符号链接；-r 只把命令行上的链接当普通参数 */
     int silent; /* -s: 打开失败时不打印诊断 */
     int err;    /* 曾经有文件打开失败，退出码要变成 2 */
 } grepopts;
@@ -667,13 +696,15 @@ static int grep_stream(regex *re, const char *data, size_t len, const char *labe
     return found;
 }
 
-static int grep_path(regex *re, const char *path, grepopts *o, int show_names) {
+static int grep_path(regex *re, const char *path, grepopts *o, int show_names, int explicit_arg,
+                     int depth) {
+    if (depth > 64) return 0; /* -R 跟随链接时的兜底，防 junction 自环 */
     wchar_t *wpath = path_to_win(path);
     DWORD attrs = wpath ? GetFileAttributesW(wpath) : INVALID_FILE_ATTRIBUTES;
     xfree(wpath);
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
-        (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
-        return 0; /* 目录链接不递归，避免 junction 环 */
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) && !explicit_arg && !o->follow)
+        return 0; /* 递归中遇到目录链接：grep -r 不跟随，grep -R 才跟随 */
     if (ws_is_dir(path)) {
         int total = 0;
         diriter it;
@@ -685,9 +716,17 @@ static int grep_path(regex *re, const char *path, grepopts *o, int show_names) {
                     continue;
                 }
                 char *sub = path_join(path, e.name);
-                /* 不跟符号链接/junction 目录：grep -r 默认不递归符号链接，
-                   而且指回祖先的 junction 会无限递归。 */
-                if (!(e.is_dir && e.is_link)) total += grep_path(re, sub, o, 1);
+                /* GNU grep -r 不跟随递归中遇到的符号链接（无论文件还是目录），
+                   只有 -R 才跟随；以前文件链接被当成普通文件读，内容重复出现。
+                   命令行上显式给出的链接仍然按 explicit_arg 处理。 */
+                if (!o->follow && e.is_link) {
+                    xfree(sub);
+                    xfree(e.name);
+                    continue;
+                }
+                /* 目录链接只允许 -R；即使 -R 也用深度上限兜底，避免 junction 环。 */
+                if (!(e.is_dir && e.is_link && !o->follow))
+                    total += grep_path(re, sub, o, 1, 0, depth + 1);
                 xfree(sub);
                 xfree(e.name);
             }
@@ -786,8 +825,8 @@ int applet_grep(int argc, char **argv) {
             case 'n': o.line_no = 1; break;
             case 'l': o.files_with = 1; break;
             case 'L': o.files_without = 1; break;
-            case 'r':
-            case 'R': o.recursive = 1; break;
+            case 'r': o.recursive = 1; break;
+            case 'R': o.recursive = 1; o.follow = 1; break;
             case 'E': o.extended = 1; break;
             case 'F': o.fixed = 1; break;
             case 'G': o.extended = 0; break;
@@ -849,7 +888,7 @@ int applet_grep(int argc, char **argv) {
         sb_free(&sb);
     } else {
         int show_names = ((argc - i) > 1 || o.with_name) && !o.no_name;
-        for (; i < argc; i++) total += grep_path(re, argv[i], &o, show_names);
+        for (; i < argc; i++) total += grep_path(re, argv[i], &o, show_names, 1, 0);
     }
     re_free(re);
     sb_free(&combined);

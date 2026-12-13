@@ -1302,6 +1302,159 @@ BI(bi_command) {
     return spawn_external(sh, argv + 1, ws_io->in, ws_io->outh, ws_io->errh, 1, NULL, NULL);
 }
 
+/* compgen：按前缀生成补全候选。bash 把它做成内建，因为它要读别名、变量、
+ * 函数和 PATH；这里同样放在内建层。支持 -a/-b/-c/-d/-f/-v/-A/-W 的常用
+ * 组合，输出排序后去重，便于 `compgen -c | grep ...` 这类脚本使用。 */
+static int compgen_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void compgen_add(strvec *out, const char *s, const char *prefix) {
+    if (!s || !*s) return;
+    size_t n = strlen(prefix);
+    if (n && strncmp(s, prefix, n) != 0) return;
+    for (size_t i = 0; i < out->count; i++)
+        if (strcmp(out->items[i], s) == 0) return;
+    sv_push(out, s);
+}
+
+static void compgen_path(strvec *out, const char *prefix) {
+    const char *path = var_get(&g_shell->vars, "PATH");
+    if (!path) return;
+    char *copy = xstrdup(path);
+    char *save = NULL;
+    for (char *dir = strtok_s(copy, ";", &save); dir; dir = strtok_s(NULL, ";", &save)) {
+        if (!*dir) continue;
+        char pat[MAX_PATH * 2];
+        snprintf(pat, sizeof(pat), "%s\\%s*", dir, prefix);
+        wchar_t *wp = u8_to_w(pat);
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(wp, &fd);
+        xfree(wp);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            char *name = w_to_u8(fd.cFileName);
+            if (!name) continue;
+            char *dot = strrchr(name, '.');
+            int is_cmd = dot && (_stricmp(dot, ".exe") == 0 || _stricmp(dot, ".com") == 0 ||
+                                 _stricmp(dot, ".bat") == 0 || _stricmp(dot, ".cmd") == 0 ||
+                                 _stricmp(dot, ".ps1") == 0);
+            if (!is_cmd) { /* PATH 里的 DLL/配置/清单不是命令，别混进补全 */
+                xfree(name);
+                continue;
+            }
+            *dot = 0;
+            compgen_add(out, name, prefix);
+            xfree(name);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    xfree(copy);
+}
+
+static void compgen_files(strvec *out, const char *prefix, int dirs_only) {
+    char pat[MAX_PATH];
+    snprintf(pat, sizeof(pat), "%s*", prefix);
+    wchar_t *wp = u8_to_w(pat);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wp, &fd);
+    xfree(wp);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        int isdir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (dirs_only && !isdir) continue;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        char *name = w_to_u8(fd.cFileName);
+        compgen_add(out, name, prefix);
+        xfree(name);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+BI(bi_compgen) {
+    int do_alias = 0, do_builtin = 0, do_command = 0, do_dir = 0, do_file = 0, do_var = 0;
+    strvec words;
+    sv_init(&words);
+    int i = 1;
+    for (; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--") == 0) { i++; break; }
+        if (a[0] != '-') break;
+        if (strcmp(a, "-A") == 0 && i + 1 < argc) {
+            const char *what = argv[++i];
+            if (strcmp(what, "alias") == 0) do_alias = 1;
+            else if (strcmp(what, "builtin") == 0) do_builtin = 1;
+            else if (strcmp(what, "command") == 0) do_command = 1;
+            else if (strcmp(what, "directory") == 0) do_dir = 1;
+            else if (strcmp(what, "file") == 0) do_file = 1;
+            else if (strcmp(what, "variable") == 0) do_var = 1;
+            continue;
+        }
+        if (strcmp(a, "-W") == 0 && i + 1 < argc) {
+            char *copy = xstrdup(argv[++i]);
+            char *save = NULL;
+            for (char *w = strtok_s(copy, " \t", &save); w; w = strtok_s(NULL, " \t", &save))
+                sv_push(&words, w);
+            xfree(copy);
+            continue;
+        }
+        for (const char *p = a + 1; *p; p++) {
+            switch (*p) {
+            case 'a': do_alias = 1; break;
+            case 'b': do_builtin = 1; break;
+            case 'c': do_command = 1; break;
+            case 'd': do_dir = 1; break;
+            case 'f': do_file = 1; break;
+            case 'v': do_var = 1; break;
+            case 'k': break; /* keyword completion：本 shell 的关键字很少，忽略 */
+            default:
+                errf("compgen: invalid option -- '%c'\n", *p);
+                sv_free(&words);
+                return 2;
+            }
+        }
+    }
+    const char *prefix = (i < argc) ? argv[i] : "";
+    /* 不带任何动作时 bash 只列出 -W 的词；这里也接受 */
+    if (!do_alias && !do_builtin && !do_command && !do_dir && !do_file && !do_var &&
+        words.count == 0)
+        do_command = 1;
+
+    strvec cand;
+    sv_init(&cand);
+    if (do_alias)
+        for (size_t k = 0; k < g_shell->aliases.count; k++)
+            compgen_add(&cand, g_shell->aliases.items[k].name, prefix);
+    if (do_var)
+        for (size_t k = 0; k < g_shell->vars.count; k++)
+            compgen_add(&cand, g_shell->vars.items[k].name, prefix);
+    if (do_builtin)
+        for (size_t k = 0; k < builtin_count(); k++)
+            compgen_add(&cand, builtin_name_at(k), prefix);
+    if (do_command) {
+        for (size_t k = 0; k < builtin_count(); k++)
+            compgen_add(&cand, builtin_name_at(k), prefix);
+        size_t n = 0;
+        const applet_def *tab = applet_table(&n);
+        for (size_t k = 0; k < n; k++) compgen_add(&cand, tab[k].name, prefix);
+        for (size_t k = 0; k < g_shell->funcs.count; k++)
+            compgen_add(&cand, g_shell->funcs.items[k].name, prefix);
+        compgen_path(&cand, prefix);
+    }
+    if (do_dir) compgen_files(&cand, prefix, 1);
+    if (do_file) compgen_files(&cand, prefix, 0);
+    for (size_t k = 0; k < words.count; k++) compgen_add(&cand, words.items[k], prefix);
+    qsort(cand.items, cand.count, sizeof(char *), compgen_cmp);
+    for (size_t k = 0; k < cand.count; k++) {
+        out(cand.items[k]);
+        out("\n");
+    }
+    sv_free(&cand);
+    sv_free(&words);
+    return 0;
+}
+
 BI(bi_help) {
     /* Chinese by design: the summaries live in src\core\man.c next to the man
        pages, so `help` and `man` can never disagree about what a command does */
@@ -1383,6 +1536,7 @@ static const builtin_def g_builtins[] = {
     {"sudo", bi_sudo, "run one command with SYSTEM privileges"},
     {"su", bi_su, "switch this shell to a root session without timeout"},
     {"command", bi_command, "execute a simple command"},
+    {"compgen", bi_compgen, "generate possible completion matches"},
     {NULL, NULL, NULL}};
 
 int builtin_lookup(const char *name) {

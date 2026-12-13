@@ -287,6 +287,18 @@ static const ws_doc g_docs[] = {
  "空模式（grep ''）匹配所有行，与 GNU 一致。",
  "sed(1) awk(1) cut(1)"},
 
+{"awk", "模式扫描与文本处理",
+ "awk [-F 分隔符] [-v 变量=值] '程序' [文件...]",
+ "按“模式 { 动作 }”逐行处理文本；BEGIN/END 在首行前、末行后执行。",
+ "  -F  字段分隔符（单字符；默认按空白切分）\n"
+ "  -v  预设变量，如 -v n=3\n"
+ "  $0 整行，$1..$NF 字段，NR/FNR 行号，NF 字段数\n"
+ "  print/printf、赋值与 +=/-=/*=//=、if/else、while、next/exit\n"
+ "  /正则/、~、!~、&&、||、!、比较与四则运算\n"
+ "  数组：count[$1]++",
+ "实现了日常一行流所需的子集；未实现 getline、sub/gsub、输出重定向和 for 循环。",
+ "grep(1) sed(1) cut(1) sort(1)"},
+
 {"sed", "流编辑器",
  "sed [-nE] [-e 脚本] [-i[后缀]] [脚本] [文件...]",
  "对每一行依次执行脚本里的命令，默认输出结果。",
@@ -756,13 +768,14 @@ static const ws_doc g_docs[] = {
  "显示宽度按 CJK 双列计算，中英混排不会错位。", "paste(1) fmt(1)"},
 
 {"find", "按条件查找文件",
- "find [路径...] [-name 模式] [-iname 模式] [-path 模式] [-type f|d] [-maxdepth N] [-mindepth N] [-size N] [-empty] [-newer 文件] [-print] [-print0] [-delete]",
+ "find [路径...] [-name 模式] [-iname 模式] [-path 模式] [-type f|d] [-maxdepth N] [-mindepth N] [-size N] [-mtime N] [-empty] [-newer 文件] [-print] [-print0] [-delete]",
  "递归遍历目录并按条件过滤，默认打印命中的路径。",
  "  -name -iname  文件名模式，后者忽略大小写\n"
  "  -path  路径模式\n"
  "  -type  f 文件、d 目录\n"
  "  -maxdepth -mindepth  深度限制\n"
  "  -size  大小下限（字节）  -empty  空文件或空目录\n"
+ "  -mtime N  修改时间在 N 天前（+N 更早，-N 更近）\n"
  "  -newer  修改时间晚于参照文件（100ns 精度比较）\n"
  "  -print0  以 NUL 分隔输出\n"
  "  -delete  删除命中项，目录按后序删除",
@@ -1020,6 +1033,19 @@ static const ws_doc g_docs[] = {
  "跳过别名直接执行命令。",
  "  -v  只输出命令的路径或类型",
  NULL, "type(1) which(1)"},
+
+{"compgen", "生成补全候选",
+ "compgen [-abcfdv] [-A 类型] [-W 词表] [前缀]",
+ "按前缀列出可补全的别名、内建、命令、目录、文件或变量，常用于脚本和补全函数。",
+ "  -a  别名\n"
+ "  -b  内建命令\n"
+ "  -c  全部命令（内建、applet、函数、PATH 中的可执行文件）\n"
+ "  -d  目录\n"
+ "  -f  文件与目录\n"
+ "  -v  变量名\n"
+ "  -A 类型  等价于上面的单字母形式：alias/builtin/command/directory/file/variable\n"
+ "  -W 词表  以空白分隔的候选词",
+ "输出按名称排序并去重。", "complete(1) type(1)"},
 
 {"help", "显示中文摘要",
  "help [命令]",

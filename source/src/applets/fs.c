@@ -270,9 +270,22 @@ static int ls_one_dir(const char *path, lsopts *o, int header) {
             }
             direntry de;
             memset(&de, 0, sizeof(de));
+            /* 合成条目也要带真实元数据：GNU ls 的 . 和 .. 显示目录自己的
+               大小/时间，而不是 `??? ?? ??:??`。这里分别查询当前目录和父
+               目录；查询失败时保留零值，由 ls_time_str 打印占位符。 */
+            char *dotpath = (k == 0) ? xstrdup(path) : path_join(path, "..");
+            if (dotpath && ws_entry_info(dotpath, &de) < 0) {
+                memset(&de, 0, sizeof(de));
+                de.is_dir = 1;
+                de.attrs = FILE_ATTRIBUTE_DIRECTORY;
+            }
+            xfree(dotpath);
             de.name = xstrdup(k == 0 ? "." : "..");
             de.is_dir = 1;
-            de.attrs = FILE_ATTRIBUTE_DIRECTORY;
+            /* 目录的“大小”在 Windows 上是目录索引的字节数（常见 8192、
+               数 MB），与 GNU ls 显示的 4096/0 差异很大；合成条目只借时间，
+               大小归零，避免 `total` 被目录元数据撑大。 */
+            de.size = 0;
             ents[n].name = de.name;
             ents[n].e = de;
             n++;
@@ -2226,17 +2239,19 @@ int applet_file(int argc, char **argv) {
             desc = "Zip archive data";
         else if (n >= 2 && buf[0] == 0x1f && buf[1] == 0x8b) desc = "gzip compressed data";
         else {
-            int ascii = 1, utf8 = 1;
+            int ascii = 1, utf8 = 1, binary = 0;
             for (DWORD k = 0; k < n; k++) {
-                if (buf[k] == 0) {
-                    ascii = 0;
-                    utf8 = 0;
-                    break;
-                }
-                if (buf[k] < 0x09) ascii = 0;
-                if (buf[k] > 0x7e) ascii = 0;
+                unsigned char c = (unsigned char)buf[k];
+                /* NUL 和除 \t\n\r 之外的 C0 控制字符是二进制文件的强信号。
+                   以前只看“能不能按 UTF-8 解码”，NUL 本身是合法 ASCII，
+                   于是含 NUL 的数据被误判成 Unicode text。 */
+                if (c == 0 || (c < 0x20 && c != '\t' && c != '\n' && c != '\r') ||
+                    c == 0x7f)
+                    binary = 1;
+                if (c == 0 || c < 0x09 || c > 0x7e) ascii = 0;
             }
-            if (ascii) desc = "ASCII text";
+            if (binary) desc = "data";
+            else if (ascii) desc = "ASCII text";
             else {
                 /* crude UTF-8 validation */
                 DWORD k = 0;

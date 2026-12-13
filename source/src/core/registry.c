@@ -39,6 +39,7 @@ int applet_head(int argc, char **argv);
 int applet_tail(int argc, char **argv);
 int applet_wc(int argc, char **argv);
 int applet_grep(int argc, char **argv);
+int applet_awk(int argc, char **argv);
 int applet_sed(int argc, char **argv);
 int applet_sort(int argc, char **argv);
 int applet_uniq(int argc, char **argv);
@@ -145,6 +146,7 @@ static const applet_def g_applets[] = {
     {"tail", applet_tail, "output the last part of files"},
     {"wc", applet_wc, "print newline, word and byte counts"},
     {"grep", applet_grep, "print lines matching a pattern"},
+    {"awk", applet_awk, "pattern scanning and text processing language"},
     {"sed", applet_sed, "stream editor"},
     {"sort", applet_sort, "sort lines of text files"},
     {"uniq", applet_uniq, "report or omit repeated lines"},
