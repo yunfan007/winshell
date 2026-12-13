@@ -11,7 +11,7 @@ hand:
 """
 import io, os, struct, zlib
 
-ROOT = r'F:\个人项目\本地程序\WinShell'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, 'assets', 'icon-source.png')
 
 

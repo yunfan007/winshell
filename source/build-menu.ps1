@@ -71,11 +71,14 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:Root        = $PSScriptRoot
-$script:DistDir     = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\build'))
-$script:ManualDir   = Join-Path $PSScriptRoot 'tex\manual'
-$script:InstallerDir = Join-Path $PSScriptRoot 'installer'
-$script:ProofDir    = Join-Path $PSScriptRoot 'proof'
+# 所有路径都相对于脚本所在目录。先把工作目录固定到 source\，后面的构建、
+# 复制、清理只写相对路径，项目被移动到任何位置都不需要改脚本。
+Set-Location -LiteralPath $PSScriptRoot
+$script:Root        = '.'
+$script:DistDir     = '..\build'
+$script:ManualDir   = 'tex\manual'
+$script:InstallerDir = 'installer'
+$script:ProofDir    = 'proof'
 $script:Version     = '1.0.0'
 $script:Status      = ''
 $script:Results     = @()
@@ -149,9 +152,9 @@ function Get-InstallerVersion {
 }
 
 function Get-ShellOutputDir {
-    if ($Config -eq 'release') { return (Join-Path $script:Root 'build') }
+    if ($Config -eq 'release') { return 'build' }
     $arch = if ($Config -eq 'asan') { 'x86' } else { 'x64' }
-    return (Join-Path $script:Root (Join-Path 'build' "$Config-$arch"))
+    return (Join-Path 'build' "$Config-$arch")
 }
 
 function Get-ConfigLabel {
@@ -399,7 +402,7 @@ function Invoke-ShellBuild {
     Write-Host "  -> $outDir" -ForegroundColor DarkGray
 
     $code = Invoke-Native -FilePath $pwsh -Arguments @(
-        '-NoProfile', '-File', (Join-Path $script:Root 'build.ps1'), '-Config', $Config
+        '-NoProfile', '-File', '.\build.ps1', '-Config', $Config
     ) -WorkingDirectory $script:Root
 
     if ($code -ne 0) {

@@ -18,10 +18,16 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$root = $PSScriptRoot
+
+# 以脚本目录为唯一锚点，后续全部使用相对路径；项目换位置、盘符或用户名
+# 都不需要改构建脚本。
+Set-Location -LiteralPath $PSScriptRoot
 
 # ---------------------------------------------------------------- toolchain
-$vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+# vswhere 的安装位置由 Windows 环境变量决定，不写死系统盘路径。
+$programFilesX86 = ${env:ProgramFiles(x86)}
+if (-not $programFilesX86) { $programFilesX86 = $env:ProgramFiles }
+$vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere not found: $vswhere" }
 $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vsPath) { throw 'MSVC x64 toolset not installed' }
@@ -49,7 +55,7 @@ function Find-Rc {
         $cand = Join-Path $env:WindowsSdkBinPath 'x64\rc.exe'
         if (Test-Path -LiteralPath $cand) { return $cand }
     }
-    $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+    $kits = Join-Path $programFilesX86 'Windows Kits\10\bin'
     if (Test-Path -LiteralPath $kits) {
         $rc = Get-ChildItem -LiteralPath $kits -Recurse -Filter rc.exe -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match '\\x64\\rc\.exe$' } |
@@ -60,12 +66,12 @@ function Find-Rc {
 }
 
 # ---------------------------------------------------------------- layout
-$outDir = if ($Config -eq 'release' -and $Arch -eq 'x64') { Join-Path $root 'build' } else { Join-Path $root (Join-Path 'build' "$Config-$Arch") }
+$outDir = if ($Config -eq 'release' -and $Arch -eq 'x64') { 'build' } else { Join-Path 'build' "$Config-$Arch" }
 $objDir = Join-Path $outDir 'obj'
 if ($Clean -and (Test-Path -LiteralPath $outDir)) { Remove-Item -LiteralPath $outDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $objDir > $null
 
-$allSources = Get-ChildItem -LiteralPath (Join-Path $root 'src') -Recurse -Filter *.c |
+$allSources = Get-ChildItem -LiteralPath 'src' -Recurse -Filter *.c |
     Sort-Object FullName | Select-Object -ExpandProperty FullName
 if (-not $allSources) { throw 'no C sources found under src\' }
 # the daemon has its own main() and links its own executable
@@ -75,8 +81,8 @@ $daemonSources = @($allSources | Where-Object { $_ -match '\\src\\daemon\\' }) +
 
 $common = @(
     '/nologo', '/std:c11', '/utf-8', '/W4', '/permissive-',
-    "/I$(Join-Path $root 'include')",
     '/D_CRT_SECURE_NO_WARNINGS', '/D_CRT_NONSTDC_NO_DEPRECATE',
+    '/Iinclude',
     '/DWIN32_LEAN_AND_MEAN', '/DUNICODE', '/D_UNICODE',
     '/external:W0', '/wd4100'
 )
@@ -95,9 +101,9 @@ $rc = Find-Rc
 if (-not $rc) { throw 'rc.exe not found (install the Windows SDK, or set WindowsSdkBinPath)' }
 $appRes = Join-Path $objDir 'app.res'
 $daemonRes = Join-Path $objDir 'daemon.res'
-& $rc /nologo /fo $appRes (Join-Path $root 'assets\app.rc')
+& $rc /nologo /fo $appRes 'assets\app.rc'
 if ($LASTEXITCODE -ne 0) { throw "rc.exe failed on assets\\app.rc" }
-& $rc /nologo /fo $daemonRes (Join-Path $root 'assets\daemon.rc')
+& $rc /nologo /fo $daemonRes 'assets\daemon.rc'
 if ($LASTEXITCODE -ne 0) { throw "rc.exe failed on assets\\daemon.rc" }
 
 Write-Host "[build] config=$Config arch=$Arch  sources=$($sources.Count)  out=$exe" -ForegroundColor Cyan

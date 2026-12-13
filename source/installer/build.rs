@@ -24,15 +24,22 @@ fn find_rc() -> Option<PathBuf> {
             return Some(cand);
         }
     }
-    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    // SDK 根目录从 Windows 环境读取，不写死系统盘路径，避免系统盘
+    // 或 Program Files 目录被重定向时构建失败。
+    let kits = env::var_os("ProgramFiles(x86)")
+        .or_else(|| env::var_os("ProgramFiles"))
+        .map(PathBuf::from)
+        .map(|p| p.join("Windows Kits").join("10").join("bin"));
     let mut best: Option<(String, PathBuf)> = None;
-    if let Ok(entries) = fs::read_dir(kits) {
-        for entry in entries.flatten() {
-            let cand = entry.path().join("x64").join("rc.exe");
-            if cand.is_file() {
-                let key = entry.file_name().to_string_lossy().into_owned();
-                if best.as_ref().map(|(k, _)| key > *k).unwrap_or(true) {
-                    best = Some((key, cand));
+    if let Some(kits) = kits {
+        if let Ok(entries) = fs::read_dir(kits) {
+            for entry in entries.flatten() {
+                let cand = entry.path().join("x64").join("rc.exe");
+                if cand.is_file() {
+                    let key = entry.file_name().to_string_lossy().into_owned();
+                    if best.as_ref().map(|(k, _)| key > *k).unwrap_or(true) {
+                        best = Some((key, cand));
+                    }
                 }
             }
         }

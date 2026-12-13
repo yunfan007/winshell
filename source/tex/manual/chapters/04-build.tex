@@ -18,14 +18,16 @@ pwsh -v           # 需要 7.x
 vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 \end{shellcode}
 
-\code{vswhere.exe} 固定位于 \wpath{C:\Program Files (x86)\Microsoft Visual Studio\Installer} 目录下，\file{build.ps1} 用它定位最新的 VS 安装，再读 \code{vcvars64.bat} 的环境变量（不启动子 shell 常驻，而是把 \code{set} 的输出逐行导入当前进程），因此不会污染用户的终端。
+\code{vswhere.exe} 位于 Windows 的 \wpath{Program Files (x86)\Microsoft Visual Studio\Installer} 目录下，\file{build.ps1} 从系统环境变量取得该目录再定位最新 VS 安装，不写死盘符；随后读取 \code{vcvars64.bat} 的环境变量（不启动子 shell 常驻，而是把 \code{set} 的输出逐行导入当前进程），因此不会污染用户的终端。
 
 \section{一步构建}
 
 \begin{shellcode}
-cd F:\个人项目\本地程序\WinShell\source
+cd .\source
 pwsh -NoProfile -File .\build.ps1
 \end{shellcode}
+
+构建脚本以自身所在目录为锚点，项目内的源码、资源、输出和清理路径一律使用相对路径；移动项目目录或更换盘符后不需要修改脚本。
 
 成功时输出两行 \code{[build] ok}，产物为：
 
@@ -66,7 +68,7 @@ pwsh -NoProfile -File .\build-menu.ps1 -Only manual -Config release
 \begin{enumerate}
   \item \term{定位工具链}：\code{vswhere} 找 VS，选 \code{vcvars64.bat}（x86 时用 \code{vcvars32.bat}）；若当前环境没有 \code{cl.exe}，导入 vcvars 输出的环境变量。
   \item \term{收集源文件}：递归扫 \file{src} 下的 \code{*.c}，按完整路径排序（保证编译顺序稳定，便于比对日志）。\file{src/daemon} 下的文件单独成组，因为守护进程有自己的 \code{main()}；\file{src/wire} 同时进两个目标。
-  \item \term{编译资源}：\code{Find-Rc} 先在 \code{WindowsSdkBinPath} 里找 \code{x64/rc.exe}，找不到就扫 \wpath{C:\Program Files (x86)\Windows Kits\10\bin}，二者都失败时直接报错——宁可构建失败，也不要产出一个没有图标的 exe。
+  \item \term{编译资源}：\code{Find-Rc} 先在 \code{WindowsSdkBinPath} 里找 \code{x64/rc.exe}，找不到就扫描系统 \code{Program Files (x86)} 下 \code{Windows Kits/10/bin}（目录本身从环境变量取得），二者都失败时直接报错——宁可构建失败，也不要产出一个没有图标的 exe。
   \item \term{编译主程序}：一次 \code{cl.exe} 调用传入全部源文件（不做增量，32 个文件全量编译约十几秒），\code{/Fo} 指向 \file{obj}，链接阶段加入 \file{app.res} 与系统库。
   \item \term{编译守护进程}：同样的编译选项，源文件换成 \file{daemon} 加 \file{wire}，链接 \file{daemon.res}。
   \item \term{ASan 特例}：\code{-Config asan} 时自动切到 x86（本机只装了 32 位 ASan 运行库），并把 \file{clang_rt.asan_dynamic-i386.dll} 复制到产物旁边，否则 exe 起不来。
