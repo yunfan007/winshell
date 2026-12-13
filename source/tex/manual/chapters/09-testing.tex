@@ -47,7 +47,7 @@ ARC 自检覆盖 retain/release 配对、弱引用提升、对象死亡后的弱
 
 通配匹配器 \file{src/core/pat.c} 另有一份 Lean 4 模型，位于 \file{source/proof/}。模型把 \code{*}、\code{?} 和字面量抽象成归纳谓词，并证明 C 侧按控制流写成的匹配函数与声明式语义等价；定理不包含 \code{sorry}。模型边界：不建模 \code{[...]} 字符类和反斜杠转义，按 Unicode 码点而不是字节。
 
-同一工程里的 \file{Memory.lean} 进一步建模了 ARC 的所有权骨架：\code{retain} 精确加一、\code{release} 在计数为零时不再递减、最后一次释放移除对象；弱引用锁只能返回存活目标；标记-清扫收集器只保留从外部根可达的对象，并且清扫后的每条边都指向仍然存活的对象。对应定理包括 \code{retain\_strong}、\code{release\_many}、\code{weak\_lock\_some\_live}、\code{collect\_preserves\_root} 与 \code{collect\_no\_dangling}，全部无 \code{sorry}。
+同一工程里的 \file{Memory.lean} 进一步建模了 ARC 的所有权骨架，并把两处容易与 C 实现走偏的细节写进模型：\code{retain} 只对正计数生效，计数为零的对象不能被“复活”；弱引用锁除了检查目标仍存在，还要求 \code{strong > 0}，因此不会把已进入销毁路径的对象提升成强句柄。模型证明 \code{retain}/\code{release} 配对可回到原图（\code{release\_retain}）、释放不会让计数增大（\code{release\_strong\_le}）、最后一次释放会让该目标的弱引用锁全部失败（\code{weak\_lock\_none\_after\_release\_one}）。收集器部分给出精确性定理：一个槽位在清扫后仍存在，当且仅当它从外部根可达（\code{sweep\_some\_iff\_reachable}）；清扫后的图仍然是良构的（\code{sweep\_wellFormed}）；强计数大于内部入度的对象按外部根处理并必然存活（\code{collect\_preserves\_external}）。全部定理均无 \code{sorry}。
 
 证明能说明“匹配算法与所有权骨架没有漏分支”，不能替代对 C 代码的编译、内存检查和真实命令差分；三者是互补关系。模型不覆盖 Windows 堆实现、临界区并发与墓碑表，这些仍由 \code{WS\_MEMCHECK} 与压力测试负责。
 
