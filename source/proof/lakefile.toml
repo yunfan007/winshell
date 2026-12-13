@@ -1,0 +1,5 @@
+name = "winshell_proof"
+defaultTargets = ["WinShell"]
+
+[[lean_lib]]
+name = "WinShell"
