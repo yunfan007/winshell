@@ -3,7 +3,7 @@
 <h1 align="center">WinShell</h1>
 
 <p align="center"><b>把 GNU/Linux 的命令行，搬进 Windows。</b><br>
-103 个常用命令 · 真正的管道与重定向 · 可用的 sudo / su · 一个 exe 装完</p>
+104 个常用命令 · 真正的管道与重定向 · 可用的 sudo / su · 一个 exe 装完</p>
 
 <p align="center">
 <a href="https://github.com/yunfan007/winshell/releases/latest"><img src="https://img.shields.io/github/v/release/yunfan007/winshell?style=flat-square&color=2ea3a3" alt="release"></a>
@@ -46,7 +46,7 @@ echo "files: $(ls -1 | wc -l), sum: $((3 * 7))"
 # 真正可用的 sudo：输入当前 Windows 账户的密码
 sudo net session
 
-# 中文手册，141 条，按命令查
+# 中文手册，143 条，按命令查
 man sed
 ```
 
@@ -56,9 +56,10 @@ man sed
 
 | 能力 | 说明 |
 |---|---|
-| **103 个命令** | 覆盖文件与目录、文本处理、进程与系统、校验与编码、终端控制等 10 类；清单见 `help` 或说明书第 6 章 |
-| **38 个内建** | `cd` `export` `read` `test` `eval` `source` `jobs` 等，语义按 POSIX，清单用 `help` 查看 |
+| **104 个命令** | 覆盖文件与目录、文本处理、进程与系统、校验与编码、终端控制等 10 类；清单见 `help` 或说明书第 6 章 |
+| **39 个内建** | `cd` `export` `read` `test` `eval` `source` `jobs` 等，语义按 POSIX，清单用 `help` 查看 |
 | **完整语法** | 引号与转义、`${v:-x}` 系列、`$(...)`、`$((...))`、`<<` / `<<-` / `<<<`、`&&` `\|\|`、`if` `for` `while` `case`、函数与 `local`、后台作业 |
+| **文本处理** | `grep` / `sed` / `awk` / `sort` / `cut` / `tr` / `find` / `xargs` 常用选项齐全；`awk` 支持字段、模式、`BEGIN`/`END`、数组与 `for (k in a)` |
 | **真实管道** | 段间用匿名管道连接，`yes \| head` 不会互锁；重定向支持 `2>&1`、`&>`、`<>` |
 | **sudo / su** | 密码交给 Windows 的 `LogonUserW` 校验；`sudo` 令牌 5 分钟，`su` 不过期并进入 root 上下文 |
 | **内存安全** | 自研引用计数运行时（ARC）+ 三档检测：记账、毒化隔离区、保护页 |
@@ -122,7 +123,7 @@ xelatex -interaction=nonstopmode winshell-manual.tex
 README.md       项目门面
 LICENSE.md      DOCA 1.0 许可协议
 source/         源码、LaTeX、Lean 证明、构建脚本
-  src/          入口、core/、applets/（103 个命令）
+  src/          入口、core/、applets/（104 个命令）
   include/      公共头文件
   installer/    Rust + egui 安装向导
   assets/       图标、资源脚本
@@ -152,7 +153,7 @@ build/          最新安装包与 PDF
 ## 文档
 
 - 《WinShell 技术说明书》：架构、构建、使用、命令覆盖、内存模型、提权、移植、取舍，[PDF 下载](https://github.com/yunfan007/winshell/releases/latest)，LaTeX 源码在 `source/tex/manual/`；
-- 内置手册：`man <命令>`，共 141 条，`man --verify` 可自检覆盖是否完整。
+- 内置手册：`man <命令>`，共 143 条，`man --verify` 可自检覆盖是否完整。
 
 ## 许可
 

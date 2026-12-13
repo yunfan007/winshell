@@ -69,12 +69,12 @@
 \file{core/arith.c} & 求值 & 完整优先级的算术表达式、复合赋值、自增自减、\code{**}、\code{base\#digits}、三元 \\
 \file{core/funcs.c} & 函数 & 函数定义表、\code{local} 快照帧、\code{return} 与帧恢复 \\
 \file{core/exec.c} & 执行 & 内建与 applet 分派、外部进程、重定向落地、管道搭建、作业与回收 \\
-\file{core/builtins.c} & 内建 & 38 个内建的注册表与实现（\code{sudo} 与 \code{su} 另见 \file{sudo.c}） \\
-\file{core/registry.c} & 命令表 & 103 个 applet 的名称、入口、分类、摘要 \\
+\file{core/builtins.c} & 内建 & 39 个内建的注册表与实现（\code{sudo} 与 \code{su} 另见 \file{sudo.c}） \\
+\file{core/registry.c} & 命令表 & 104 个 applet 的名称、入口、分类、摘要 \\
 \file{core/helpers.c} & 小工具 & 行切分、按行读取、数值解析等共用片段 \\
 \file{core/regex.c} & 正则 & POSIX ERE 回溯引擎：分组、反向引用、字符类、区间量词 \\
 \file{core/ident.c} & 身份 & SID 到 uid/gid 的单项映射、\code{umask} 落地 \\
-\file{core/man.c} & 文档 & 141 条中文手册页；\code{help} 与 \code{man} 共用同一张表 \\
+\file{core/man.c} & 文档 & 143 条中文手册页；\code{help} 与 \code{man} 共用同一张表 \\
 \file{core/sudo.c} & 提权客户端 & 读密码并擦除、令牌缓存、构造请求 \\
 \file{core/elevate.c} & 管道客户端 & 连接守护进程、校验服务端身份、请求应答 \\
 \file{wire/wire.c} & 协议 & 帧编解码，客户端与守护进程共用一份实现 \\

@@ -2,7 +2,7 @@
 
 \section{安装与卸载}
 
-安装程序是一个 4.54 MiB 的图形向导（\file{winshell-installer.exe}），需要管理员权限，因为要写 \code{HKLM} 与 \code{Program Files}。它做四件事：把内嵌的两个 exe 写到安装目录、把该目录加入系统 \code{PATH}、写注册表与 \code{sudoers.txt}、注册并立即启动提权守护进程。
+安装程序是一个 4.58 MiB 的图形向导（\file{winshell-installer.exe}），需要管理员权限，因为要写 \code{HKLM} 与 \code{Program Files}。它做四件事：把内嵌的两个 exe 写到安装目录、把该目录加入系统 \code{PATH}、写注册表与 \code{sudoers.txt}、注册并立即启动提权守护进程。
 
 \begin{enumerate}
   \item 运行 \file{winshell-installer.exe}。第一页是“选择位置”：安装目录默认 \wpath{C:\Program Files\WinShell}，可手输或用“恢复默认”改回；下面列出将要写入的五项（程序文件、系统 \code{PATH}、注册表、sudo 白名单、计划任务），再下面是“当前状态”——点“检查状态”才去读注册表、\code{PATH}、计划任务与守护进程管道，不点就不猜。
@@ -120,7 +120,7 @@ here document 的实现方式是展开后写入一个带 \code{FILE\_FLAG\_DELET
 
 \section{变量与展开}
 
-变量赋值、导出、删除与 bash 相同：\code{x=1}、\code{export PATH=/bin:\$PATH}、\code{unset x}、\code{readonly}（只读变量在 \code{vars.c} 里带标志位）。下表是全部支持的参数展开形式。
+变量赋值、导出、删除与 bash 相同：\code{x=1}、\code{export PATH=/bin:\$PATH}、\code{unset x}、\code{readonly}（只读变量在 \code{vars.c} 里带标志位）。Windows 传进来的环境变量名大小写不敏感（常见的是 \code{Path}、\code{Temp}），WinShell 在启动时统一转成大写再入表，因此 \code{\$PATH}、\code{\$TEMP} 能直接取到完整值，\code{git}、\code{python} 这类外部命令也会按用户真实的 \code{PATH} 查找；脚本自己定义的变量仍保持大小写敏感。下表是全部支持的参数展开形式。
 
 \begin{table}[htbp]
 \centering\small
@@ -231,7 +231,7 @@ summary: 3 lines, home is /c/Users/YunFanBai
 
 \section{中文帮助系统}
 
-\code{help} 与 \code{man} 由同一张表驱动，共 141 条（103 个 applet 加 38 个内建），每条包含名称、用法、说明、选项、与 Linux 的差异、参见。
+\code{help} 与 \code{man} 由同一张表驱动，共 143 条（104 个 applet 加 39 个内建），每条包含名称、用法、说明、选项、与 Linux 的差异、参见。
 
 \begin{shellcode}
 help                 # 按“内建 / 外部命令”分组，列出全部命令的中文摘要
@@ -252,7 +252,7 @@ man --verify         # 自检：数量、缺页、重名
 \hspace*{1em}不带参数时列出当前目录内容；终端下按窗口宽度分多列，重定向时分每行一个。
 \end{quote}
 
-\code{man --verify} 输出 \code{141 条（applet 103 + 内建 38），无重复}，并作为用例 \code{MAN-007/008} 参与回归——新增命令忘了写手册页，测试会直接失败。
+\code{man --verify} 输出 \code{143 条（applet 103 + 内建 38），无重复}，并作为用例 \code{MAN-007/008} 参与回归——新增命令忘了写手册页，测试会直接失败。
 
 \section{sudo 与 su：提权}
 

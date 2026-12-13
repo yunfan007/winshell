@@ -2,7 +2,7 @@
 
 \section{覆盖策略}
 
-103 个 applet 按 Linux 使用频率挑选，分三类处理：
+104 个 applet 按 Linux 使用频率挑选，分三类处理：
 
 \begin{enumerate}
   \item \term{完整实现}：语义在 Windows 上可完整表达，逐选项对齐 GNU（\code{ls}、\code{cat}、\code{sort}、\code{find}、\code{sed}、\code{sha256sum} 等）。
@@ -14,26 +14,26 @@
 
 \begin{table}[htbp]
 \centering\small
-\caption{103 个 applet 的分类}
+\caption{104 个 applet 的分类}
 \begin{tabularx}{\linewidth}{@{}l l X@{}}
 \toprule
 \textbf{类别} & \textbf{数量} & \textbf{命令} \\
 \midrule
 文件系统 & 25 & \code{ls cat cp mv rm mkdir rmdir touch ln link unlink chmod chown chgrp stat file readlink realpath basename dirname du df tree mktemp truncate} \\
-文本处理 & 20 & \code{head tail wc grep sed sort uniq cut tr tac rev nl fold split strings expand unexpand dos2unix unix2dos iconv} \\
+文本处理 & 21 & \code{head tail wc grep sed awk sort uniq cut tr tac rev nl fold split strings expand unexpand dos2unix unix2dos iconv} \\
 二进制与校验 & 11 & \code{od xxd hexdump base64 cksum sum cmp diff tee dd shred} \\
 摘要 & 4 & \code{md5sum sha1sum sha256sum sha512sum} \\
 进程与系统信息 & 24 & \code{ps kill pkill killall pgrep pidof tty sleep yes seq date cal uptime clear nproc arch uname hostname whoami free id groups nice renice} \\
 文本整形与胶水 & 6 & \code{xargs paste comm join fmt column} \\
 计算与数值 & 3 & \code{bc factor numfmt} \\
-查找与工具 & 9 & \code{find expr timeout shuf env printenv which whereis sh man} \\
+查找与工具 & 10 & \code{find expr timeout shuf env printenv which whereis sh man} \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 每个 applet 都是同一个 exe 里的函数，通过 \file{registry.c} 的表分派：表里登记名称、入口、分类与一句中文摘要，\code{help} 直接读这张表，因此不会出现“帮助里有、实际没有”的情况。
 
-\section{38 个内建}
+\section{39 个内建}
 
 内建命令在 shell 进程内执行，能改变 shell 自身状态（当前目录、变量、作业），因此不能作为 applet。
 
@@ -55,7 +55,7 @@
 \code{eval exec} & 二次求值；\code{exec} 用命令替换当前 shell，无命令时把重定向永久装进当前 shell \\
 \code{exit logout} & 退出；\code{logout} 仅登录 shell 语义 \\
 \code{jobs fg bg wait} & 后台作业查看、等待与接管 \\
-\code{command help} & 绕过函数直接找命令；\code{help} 中文摘要 \\
+\code{command compgen help} & 绕过函数直接找命令、按前缀生成补全候选；\code{help} 中文摘要 \\
 \code{true false :} & 恒定成功/失败/空操作 \\
 \code{umask sudo su} & 权限掩码；提权执行与 root 会话 \\
 \code{local return break continue} & 函数帧、返回值、循环控制（可带层数） \\

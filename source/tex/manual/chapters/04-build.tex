@@ -91,7 +91,7 @@ pwsh -NoProfile -File .\build-menu.ps1 -Only manual -Config release
 \code{/DWIN32\_LEAN\_AND\_MEAN} & 不引入 \code{winsock.h} 等无关头，缩短编译时间、减少宏污染 \\
 \code{/O2 /GL} & 速度优先的内联与全程序优化；\code{/LTCG} 在链接期跨文件内联，实测让 \code{wc} 的内层循环少一次间接调用 \\
 \code{/GS /guard:cf} & 栈保护与控制流保护，属于零成本或近零成本的加固 \\
-\code{/OPT:REF /OPT:ICF} & 去掉未引用函数、合并相同函数体；不这么做，103 个 applet 的公共前缀会重复占空间 \\
+\code{/OPT:REF /OPT:ICF} & 去掉未引用函数、合并相同函数体；不这么做，104 个 applet 的公共前缀会重复占空间 \\
 \code{/MD} & 动态链接 CRT；换成 \code{/MT} 体积会增加约 200 KB，且与 \code{/fsanitize=address} 不兼容 \\
 \bottomrule
 \end{tabularx}
@@ -140,7 +140,7 @@ cd installer
 cargo build --release --offline
 \end{shellcode}
 
-依赖（\file{eframe}/\file{egui} 0.29、\file{winreg} 0.56、\file{windows-sys} 0.61）已在本机 cargo 缓存里，因此可以离线构建；首次在别的机器上构建需要去掉 \code{--offline} 让它拉取。\file{build.rs} 在编译期做两件事：把 64×64 RGBA 转成 Rust 常量（\code{include\_bytes!}），以及生成 \code{.rc}、调 \code{rc.exe}、通过 \code{cargo:rustc-link-arg-bins} 把 \code{.res} 塞给链接器。产物 \file{installer/target/release/winshell-installer.exe} 约 4.54 MiB（4,756,480 B），已内嵌主程序与守护进程，可单文件分发。界面的刻度、色板与实测对比度另见《工程手册》第 6 章。
+依赖（\file{eframe}/\file{egui} 0.29、\file{winreg} 0.56、\file{windows-sys} 0.61）已在本机 cargo 缓存里，因此可以离线构建；首次在别的机器上构建需要去掉 \code{--offline} 让它拉取。\file{build.rs} 在编译期做两件事：把 64×64 RGBA 转成 Rust 常量（\code{include\_bytes!}），以及生成 \code{.rc}、调 \code{rc.exe}、通过 \code{cargo:rustc-link-arg-bins} 把 \code{.res} 塞给链接器。产物 \file{installer/target/release/winshell-installer.exe} 约 4.58 MiB（4,802,048 B），已内嵌主程序与守护进程，可单文件分发。界面的刻度、色板与实测对比度另见《工程手册》第 6 章。
 
 \section{构建配置矩阵}
 

@@ -15,7 +15,7 @@
 正则 & 自研 POSIX ERE 引擎 & 不引入 PCRE；支持分组、反向引用、字符类、区间量词，供 \code{grep}/\code{sed}/\code{expr} 共用 \\
 摘要算法 & Windows CNG（\file{bcrypt.lib}） & MD5/SHA-1/SHA-256/SHA-512 走系统实现，与 coreutils 逐字节一致，无需自带算法代码 \\
 内存管理 & 自建分配器 + ARC 运行时 & 记账、毒化、守卫页三档检测；引用计数句柄防 UAF \\
-安装程序 & Rust 1.98.1 + eframe/egui 0.29 & 跨平台声明式 UI，单文件 4.54 MiB；\file{winreg} 与 \file{windows-sys} 直接操作注册表、令牌、计划任务 \\
+安装程序 & Rust 1.98.1 + eframe/egui 0.29 & 跨平台声明式 UI，单文件 4.58 MiB；\file{winreg} 与 \file{windows-sys} 直接操作注册表、令牌、计划任务 \\
 构建脚本 & PowerShell 7.6.4 & 定位 vswhere、导入 vcvars 环境、调 \code{cl.exe} 与 \code{rc.exe} \\
 测试脚本 & PowerShell + Python 3.13 & 功能用例、内存矩阵；差分测试用 Python 驱动两个 shell 并比对 \\
 文档排版 & XeLaTeX + ctex & 中文排版与代码高亮（即本文档） \\
@@ -89,7 +89,7 @@ C 的代价是内存安全要自己负责。这个代价在本项目里是用工
   \item \textbf{不用 getopt}：各命令的选项解析是十几行的显式循环，比引一个库更容易对齐 GNU 的“选项可合并、可后置”细节。
 \end{itemize}
 
-结果是 release 构建只有一个约 0.86 MiB 的 exe，链接 \file{advapi32}、\file{bcrypt}、\file{user32}、\file{shell32}、\file{ole32}、\file{version} 六个系统库，运行时只需要 VC++ 运行库（\file{vcruntime140.dll}，现代 Windows 上通常已存在）。
+结果是 release 构建只有一个约 0.71 MiB 的 exe，链接 \file{advapi32}、\file{bcrypt}、\file{user32}、\file{shell32}、\file{ole32}、\file{version} 六个系统库，运行时只需要 VC++ 运行库（\file{vcruntime140.dll}，现代 Windows 上通常已存在）。
 
 \section{工具链清单}
 

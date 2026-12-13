@@ -39,7 +39,7 @@
 
 \subsection{规模与生态}
 
-103 个 applet 覆盖的是高频命令，不是全部。GNU 的 coreutils、findutils、procps、diffutils 合起来有三百多个入口，这里做了三分之一强；\code{awk} 没有（\code{sed} 提供常用子集），\code{perl}、\code{vim}、\code{git} 这类要靠外部程序（\code{PATH} 里的照常能调）。也没有包管理器、插件体系、语法高亮补全、脚本调试器——它是一个 shell，不是一个发行版。
+104 个 applet 覆盖的是高频命令，不是全部。GNU 的 coreutils、findutils、procps、diffutils 合起来有三百多个入口，这里做了三分之一强；\code{awk} 提供日常一行流所需的子集（字段、模式、BEGIN/END、数组、常用函数），\code{perl}、\code{vim}、\code{git} 这类要靠外部程序（\code{PATH} 里的照常能调）。也没有包管理器、插件体系、语法高亮补全、脚本调试器——它是一个 shell，不是一个发行版。
 
 \subsection{安全边界}
 
@@ -55,7 +55,7 @@
 \textbf{场景} & \textbf{建议} \\
 \midrule
 日常在 Windows 上敲 \code{ls}/\code{grep}/\code{find} & 适合；启动快、中文路径无坑 \\
-把 Linux 上的运维脚本搬过来 & 适合中低复杂度；涉及 \code{trap}、\code{awk}、进程组的要先改 \\
+把 Linux 上的运维脚本搬过来 & 适合中低复杂度；\code{awk} 已覆盖常用子集，涉及 \code{trap}、进程组、\code{gawk} 扩展的要先改 \\
 CI 或构建脚本里的批处理 & 适合；单文件、可复制、退出码规范 \\
 需要完整 POSIX 语义 & 不适合，用 WSL2 \\
 需要 GNU 扩展选项（\code{sed -z}、\code{grep -P}） & 不适合，或改用 Git bash \\
