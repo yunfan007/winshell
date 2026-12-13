@@ -106,6 +106,15 @@ pub fn install(install_dir: &Path) -> Report {
         return report;
     }
 
+    // 0. stop any daemon from an earlier install/dev run.  It owns the same
+    //    named-pipe name and may keep running after the scheduled task is
+    //    replaced; the new client would then connect to an old image and
+    //    reject it as untrusted.  `taskkill` is allowed to fail when nothing
+    //    is running.
+    let _ = sys::run("schtasks", &["/End", "/TN", TASK_NAME]);
+    let _ = sys::run("taskkill", &["/F", "/IM", "winshelld.exe"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
     // 1. binaries（内嵌在安装器里，不再依赖旁边的文件）
     let copied = (|| -> Result<(), String> {
         fs::create_dir_all(install_dir).map_err(|e| format!("无法创建 {}：{e}", install_dir.display()))?;
