@@ -1,0 +1,87 @@
+\chapter{软件概览}
+
+\section{它是什么}
+
+WinShell 是一个 Windows 原生控制台 shell。它同时扮演两个角色：
+
+\begin{itemize}
+  \item \term{命令解释器}：读入命令行或脚本，做词法分析、语法分析、参数与通配展开，然后执行内建命令、applet（内置于 exe 的命令实现）或外部程序；
+  \item \term{命令集合}：把 Linux 上最常用的一百多个命令（\code{ls}、\code{grep}、\code{sed}、\code{sort}、\code{find}、\code{ps}、\code{sha256sum} 等）以 applet 形式编进同一个可执行文件，因此不需要在磁盘上摆一百多个 exe，也不需要 \code{PATH} 里塞一堆转发脚本。
+\end{itemize}
+
+与“把 GNU 工具编译到 Windows”不同，这里的每条命令都是按 Linux 的行为重新实现的：输出列宽、排序规则、退出码、错误信息格式、选项组合都对着 GNU coreutils 与 bash 的真实行为校准，并用差分测试盯着（第 9 章）。凡是 Windows 缺少语义基质、无法诚实实现的部分，宁可删除也不留占位（第 6.6 节）。
+
+\section{设计原则}
+
+这个项目的取舍可以用五条原则概括，后文的很多“为什么这样写”都能回溯到它们。
+
+\begin{enumerate}
+  \item \term{真语义优先于覆盖率}。命令表上多一个名字不值钱，值钱的是它在这个平台上真的能做事。\code{ps} 的 \code{TIME} 列取真实的内核加用户态累计时间，\code{stat} 的 inode 取 NTFS 文件索引，而不是填 0；反过来，\code{trap} 因为 Windows 没有信号机制而被删除。
+  \item \term{一致性必须可测量}。语法对不对不靠肉眼，靠对着 bash 5.3 逐条差分；命令行为对不对不靠印象，靠对着 Git 自带的那套 GNU 工具逐条比对。
+  \item \term{内存缺陷是产品缺陷}。shell 是长期驻留、频繁分配、结构复杂（AST、作业链、管道）的程序，一个 UAF 就可能在用户按回车时崩掉。因此有自建的三档检测器与一套引用计数运行时（ARC），并且把“零泄漏、零坏释放”做成每条用例的断言。
+  \item \term{帮助文档与实现同源}。\code{help} 与 \code{man} 共用一张表，新增命令却忘了写手册页时，\code{man --verify} 会让回归直接失败。
+  \item \term{提权要方便，但不能没有边界}。安装后普通用户敲 \code{sudo} 就能拿到管理员权限，但这条路径必须有认证、授权、审计与防抢占，不能变成任何本地进程都能搭便车的后门（第 8 章）。
+\end{enumerate}
+
+\section{三种运行形态}
+
+同一个可执行文件支持三种用法，覆盖交互、批处理与嵌入脚本三种场景。
+
+\begin{table}[H]
+\centering\small
+\caption{运行形态与典型用途}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{形态} & \textbf{调用方式} & \textbf{典型用途} \\
+\midrule
+交互 & \code{winshell} & 日常敲命令；此时 \code{alias} 会真正展开，提示符按 \code{PS1} 渲染 \\
+单命令 & \code{winshell -c "ls -l | wc -l"} & 从快捷方式、任务计划、其他程序里调用；退出码即命令结果 \\
+脚本 & \code{winshell script.sh} & 批处理、CI 步骤、把 Linux 上的运维脚本搬过来跑 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+另有 \code{-x} 打印执行轨迹（调试脚本时看每一步展开成了什么）、\code{-i} 强制交互语义、\code{--version} 打印版本。
+
+\section{与同类方案的对比}
+
+选择工具时最实际的比较维度是：装它要付出什么、跑起来多快、语义有多接近 Linux、以及出问题时的可见性。
+
+\begin{table}[H]
+\centering\small
+\caption{Windows 上获得 Linux 命令行的几条路线}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{2.1cm} X X X X@{}}
+\toprule
+ & \textbf{WSL2} & \textbf{Cygwin / MSYS2} & \textbf{Git Bash} & \textbf{WinShell} \\
+\midrule
+本质 & 真 Linux 内核 + 发行版 & POSIX 模拟层 + 运行时 DLL & MSYS2 的裁剪发行 & 直接调 Win32 的原生实现 \\
+安装代价 & 开虚拟化、装发行版，GB 级 & 数十至数百 MB，带目录树 & 随 Git 安装，数百 MB & 解压即用；安装程序约 4 MB \\
+单次启动 & 冷启动秒级 & 数十毫秒（加载 DLL） & 约 130 ms（实测） & 约 41 ms（实测） \\
+语义接近度 & 100\%（就是 Linux） & 高，但路径与权限是模拟的 & 中高，偏向 POSIX 子集 & 中高，逐条对齐后仍有明确差异清单 \\
+中文与 UTF-8 & 好 & 视 locale 与终端而定 & 视配置而定 & 内部统一 UTF-8，边界转 UTF-16 \\
+内存缺陷可见性 & 取决于发行版工具 & 无内建检测 & 无内建检测 & 三档检测器 + ARC 断言 \\
+管理员权限 & 发行版内 sudo，需配置 & 无 & 无 & 内建 \code{sudo}，经 SYSTEM 守护进程 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+一句话概括定位：\textbf{当你不想为了一条 \code{grep} 装一个操作系统，又不想接受“差不多能用”的模拟层时，它是中间那一档。}它不试图兼容全部 POSIX，而是把 Linux 上真正高频的那部分做扎实，并把差异写在手册里。
+
+\section{一分钟上手}
+
+\begin{shellcode}
+# 编译（需要 Visual Studio 2022 的 C++ 桌面开发组件）
+pwsh -File .\build.ps1
+
+# 直接跑
+.\build\winshell.exe
+.\build\winshell.exe -c "ls -l | wc -l"
+.\build\winshell.exe -c "printf 'b\na\n' | sort"
+
+# 安装（图形向导，需管理员）
+.\installer\target\release\winshell-installer.exe
+\end{shellcode}
+
+安装完成后新开一个终端，输入 \code{winshell} 即进入；需要管理员权限时在命令前加 \code{sudo}。
+
+% ================================================================ 第 2 章

@@ -1,0 +1,331 @@
+\chapter{使用方法}
+
+\section{安装与卸载}
+
+安装程序是一个 4.54 MiB 的图形向导（\file{winshell-installer.exe}），需要管理员权限，因为要写 \code{HKLM} 与 \code{Program Files}。它做四件事：把内嵌的两个 exe 写到安装目录、把该目录加入系统 \code{PATH}、写注册表与 \code{sudoers.txt}、注册并立即启动提权守护进程。
+
+\begin{enumerate}
+  \item 运行 \file{winshell-installer.exe}。第一页是“选择位置”：安装目录默认 \wpath{C:\Program Files\WinShell}，可手输或用“恢复默认”改回；下面列出将要写入的五项（程序文件、系统 \code{PATH}、注册表、sudo 白名单、计划任务），再下面是“当前状态”——点“检查状态”才去读注册表、\code{PATH}、计划任务与守护进程管道，不点就不猜。
+  \item 顶栏若显示红色“普通权限”，说明当前没提权；点“以管理员身份重新启动”会走 UAC 重开一个实例。没提权时“安装”按钮保持禁用，不会让你点进一个注定失败的流程。
+  \item 点“安装”。界面切到第二页，工作线程按步执行，输出面板逐行显示 Win32 的实际返回：创建目录、写两个文件、写 \code{PATH}、写 \code{HKLM\textbackslash SOFTWARE} 下的 \code{WinShell} 键、在 \code{ProgramData} 下建数据目录、注册计划任务、启动守护进程、等管道应答。
+  \item 完成后切到第三页：绿色对勾或红色叉号、成功与失败的步骤计数、失败原因，以及可直接复制的验证命令；有失败时主按钮变“重试”，已完成的步骤保留，修好原因重跑即可。“卸载”要先点一次变成“确认卸载”，再点才执行，避免误触。
+\end{enumerate}
+
+安装器里的两个 exe 是编译期用 \code{include\_bytes!} 嵌进去的，因此下载一个 \file{setup.exe} 就够了，不需要旁边再放 \file{build} 目录；重打安装包前必须先重编主程序，否则装出去的还是旧载荷。
+
+装完后验证：
+
+\begin{shellcode}
+winshell-installer.exe --check
+\end{shellcode}
+
+它逐项输出 \code{[ok]} 或 \code{[--]}，共六项：两个 exe 是否就位、注册表 \code{InstallDir} 是否设置、系统 \code{PATH} 是否含安装目录、计划任务 \code{WinShell\textbackslash ElevationDaemon} 是否存在、守护进程管道是否可连接，外加一行当前账户与 SID。
+
+\notebox{\textbf{为什么要有计划任务}：Windows 没有 \code{setuid}，普通进程无法“临时变成管理员”。安装程序注册一个“登录 15 秒后以 SYSTEM 身份启动 \file{winshelld.exe}”的计划任务，\code{sudo} 才有地方递交请求。任务由系统调度，不依赖用户手动开服务。}
+
+\section{交互模式}
+
+直接运行 \code{winshell} 进入交互。提示符由 \code{PS1} 决定，默认 \code{\textbackslash w \$ }，即当前绝对路径加 \code{\$}；路径按 MSYS 风格显示（\code{/c/Users/me}），家目录缩写成 \code{\textasciitilde}。
+
+\begin{table}[H]
+\centering\small
+\caption{提示符转义}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{转义} & \textbf{展开为} & \textbf{备注} \\
+\midrule
+\code{\textbackslash w} & 当前完整路径 & 家目录前缀显示为 \code{\textasciitilde}，与 bash 一致 \\
+\code{\textbackslash W} & 当前目录名 & 只要最后一段 \\
+\code{\textbackslash u} & 用户名 & 取 \code{USER} \\
+\code{\textbackslash h} & 主机名 & 取 \code{HOSTNAME} \\
+\code{\textbackslash \$} & \code{\$} & 普通用户与管理员都是 \code{\$}，不区分 \code{\#} \\
+\code{\textbackslash n} & 换行 & 多行提示符 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+例如把提示符改成 \code{[\textbackslash u@\textbackslash h \textbackslash W]\$ }：\code{PS1='[\textbackslash u@\textbackslash h \textbackslash W]\$ '}。交互模式下 \code{alias} 会真正展开；脚本与 \code{-c} 不展开（与 bash 默认一致，因为 bash 的非交互 shell 不读 \code{alias} 定义）。
+
+\section{三种调用方式}
+
+\begin{table}[H]
+\centering\small
+\caption{命令行选项}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{用法} & \textbf{行为} \\
+\midrule
+\code{winshell} & 交互；无控制台时按脚本读标准输入 \\
+\code{winshell -c 命令串} & 执行一条命令串后退出；\code{\$0} 记为 \code{-c} \\
+\code{winshell script.sh [参数...]} & 执行脚本；脚本内 \code{\$1} 起为参数，\code{\$0} 为脚本路径 \\
+\code{winshell -x script.sh} & 同上，但每执行一步打印轨迹（变量展开结果、分派到的命令） \\
+\code{winshell -i} & 强制交互语义（展开 \code{alias}、打印提示符） \\
+\code{winshell --version} & 打印 \code{winshell 1.0.0 (Linux-compatible shell for Windows)} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\notebox{\textbf{在 PowerShell 里传参的坑}：\code{-c} 后面的脚本若含引号、\code{|}、\code{\$}，PowerShell 会先做一轮解析。稳妥做法是写进 \file{.sh} 再执行，或用单引号包裹整段：\code{winshell -c 'ls -l | wc -l'}。}
+
+\section{路径映射}
+
+WinShell 内部用正斜杠，入口处把 Windows 路径翻译成 shell 路径，因此粘贴 Windows 路径也能用。
+
+\begin{table}[H]
+\centering\small
+\caption{路径形式}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{写法} & \textbf{含义} & \textbf{备注} \\
+\midrule
+\code{/c/Users/me} & \wpath{C:\Users\me} & MSYS 风格；盘符小写，用作路径前缀 \\
+\code{/f/}个人项目 & \code{F:} 下的同名目录 & 含中文的路径同样有效 \\
+\code{/} & 当前盘符根目录 & 例如当前在 \code{F:} 时 \code{/} 即该盘根目录 \code{F:\textbackslash} \\
+\code{\textasciitilde} & 家目录 & \code{HOME}，形如 \code{/c/Users/me} \\
+\code{/tmp} & 用户临时目录 & 映射到 \code{GetTempPath}；\code{/tmp/x} 同样映射 \\
+\code{/dev/null} & 空设备 & 写丢弃、读立即 EOF；\code{/dev/zero} 读无限零字节 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+注意 \code{cd} 之后 \code{PWD} 与提示符都显示 shell 形式；传给外部 Windows 程序时会在边界转回 \wpath{C:\...}，所以 \code{notepad ./a.txt} 这类调用照常工作。
+
+\section{重定向与管道}
+
+\begin{table}[htbp]
+\centering\small
+\caption{重定向语法}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{语法} & \textbf{作用} \\
+\midrule
+\code{> 文件}、\code{>> 文件} & 覆盖写、追加写标准输出；文件不存在则创建 \\
+\code{< 文件} & 标准输入重定向 \\
+\code{2>}、\code{2>>} & 标准错误重定向 \\
+\code{\&> 文件} & 标准输出与标准错误一起重定向 \\
+\code{2>\&1}、\code{>\&2} & 错误并入输出、输出并入错误（顺序敏感，与 bash 相同） \\
+\code{3>文件}、\code{3>\&1} & 高位描述符；默认只对当前命令有效，\code{exec 3>文件} 则永久装入当前 shell \\
+\code{1>\&-}、\code{0<\&-} & 关闭标准描述符；实现上用 NUL 设备承接，读立即 EOF、写被丢弃 \\
+\code{<<EOF} & here document：正文按参数/命令替换展开，遇到独立一行 \code{EOF} 结束 \\
+\code{<<-EOF} & 同上，并去掉每行行首的制表符 \\
+\code{<<'EOF'}、\code{<<"EOF"} & 正文原样传入，不做任何展开 \\
+\code{cmd1 | cmd2} & 管道；每段在自己的 shell 副本里执行 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+here document 的实现方式是展开后写入一个带 \code{FILE\_FLAG\_DELETE\_ON\_CLOSE} 的临时文件，再把这个句柄当作标准输入——这样 \code{read}、\code{cat}、外部程序拿到的都是普通可 seek 的文件句柄，不需要为它单独做一套内存管道。
+
+高位描述符遵循 POSIX 的“命令级生命周期”：\code{echo x 3>f} 只在这条命令期间打开 \code{3}，命令结束就关闭并恢复原来的 \code{3}；\code{exec 3>f} 则不同，它把描述符永久装进当前 shell。标准描述符也一样：\code{exec >build.log}、\code{exec 2>\&1}、\code{exec 0<input} 会影响后续命令，直到再次 \code{exec} 或 shell 退出；每次 \code{exec} 打开新句柄时会关闭旧的，避免反复重定向泄漏 Windows 句柄。\code{exec 3>\&-} 关闭永久描述符，\code{cmd 3>\&-} 只关闭当前命令的临时描述符。
+
+\section{变量与展开}
+
+变量赋值、导出、删除与 bash 相同：\code{x=1}、\code{export PATH=/bin:\$PATH}、\code{unset x}、\code{readonly}（只读变量在 \code{vars.c} 里带标志位）。下表是全部支持的参数展开形式。
+
+\begin{table}[htbp]
+\centering\small
+\caption{参数展开}
+\begin{tabularx}{\linewidth}{@{}XXX@{}}
+\toprule
+\textbf{写法} & \textbf{含义} & \textbf{示例结果} \\
+\midrule
+\code{\$\{x:-d\}} & 未设置或为空时用 \code{d} & \code{x=} → \code{d} \\
+\code{\$\{x:=d\}} & 未设置或为空时赋值为 \code{d} 并用它 & \code{x} 变为 \code{d} \\
+\code{\$\{x:+d\}} & 已设置且非空时用 \code{d}，否则空 & 常用于“有值才输出” \\
+\code{\$\{x:?msg\}} & 未设置或为空时报错并退出 & 参数校验 \\
+\code{\$\{x\#p\}}、\code{\$\{x\#\#p\}} & 删最短/最长前缀（模式） & \code{x=a/b/c} → \code{b/c}、\code{c} \\
+\code{\$\{x\%s\}}、\code{\$\{x\%\%s\}} & 删最短/最长后缀 & \code{x=a/b/c} → \code{a/b}、\code{a} \\
+\code{\$\{x/旧/新\}}、\code{\$\{x//旧/新\}} & 替换首个/全部 & 支持通配模式 \\
+\code{\$\{x:起:长\}} & 子串（按 Unicode 码点） & 负数从尾部计，不切断 UTF-8 序列 \\
+\code{\$\{x\^{}\^{}\}}、\code{\$\{x,,\}} & 全大写、全小写 & 可带模式：\code{\$\{x\^{}\^{}b\}} 只转换匹配字符（ASCII 大小写） \\
+\code{\$\{\#x\}} & 长度（Unicode 码点） & 中文按字符计，与 UTF-8 locale 的 bash 一致；\code{\$\{\#@\}} 是位置参数个数 \\
+\code{\$\{!ref\}} & 间接引用 & \code{ref=x} 取 \code{x} 的值 \\
+\code{\$\{x@Q\}} & 重新加引号 & 单引号形式，可直接拼回命令行 \\
+\code{\$?} \code{\$\$} \code{\$\#} \code{\$@} \code{\$*} \code{\$0..\$9} & 状态、PID、参数个数、参数列表、脚本名、位置参数 & \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+其他展开：命令替换 \code{\$(...)} 与反引号（可嵌套）、算术 \code{\$((...))}、大括号 \code{\{a,b\}} 与 \code{\{1..3\}}、\code{\textasciitilde}、字段拆分（按 \code{IFS}）、通配 \code{* ? [..]}（支持 \code{[a-z]}、\code{[!...]}、\code{[\textasciicircum...]} 与反斜杠转义）。通配无匹配时保留字面量。
+
+\section{算术与函数}
+
+算术求值器支持完整优先级：\code{+ - * / \%}、\code{** }、\code{<< >>}、\code{< <= > >= == !=}、\code{\& | \^{} \&\& || !}、三元 \code{?:}、赋值与复合赋值、前后缀 \code{++}/\code{--}、进制 \code{16\#ff}、括号。变量名直接写即可，不需要 \code{\$}。
+
+\begin{shellcode}
+x=5
+echo $((x*2+1))        # 11
+echo $((2**10))        # 1024
+echo $((16#ff))        # 255
+y=$(( x > 3 ? 100 : 200 ))
+echo $((y))            # 100
+\end{shellcode}
+
+函数用 \code{name() \{ ...; \}} 定义，参数是 \code{\$1..\$\#}，\code{local} 在当前帧里建快照，函数返回后自动恢复——这是 \code{funcs.c} 的帧栈，不是简单的作用域标志，所以递归函数里的 \code{local} 互不干扰。
+
+\begin{shellcode}
+greet() {
+    local who=$1
+    echo "hello, $who"
+}
+who=outer
+greet world      # hello, world
+echo "$who"      # outer
+\end{shellcode}
+
+\section{控制流与脚本}
+
+\code{if}/\code{elif}/\code{else}、\code{for}、\code{while}、\code{until} 与 \code{case} 都按 POSIX 形式解析；条件位置直接写命令，以退出码判断真假，不需要 \code{test} 包一层（当然也可以写 \code{[ ... ]}）。
+
+\begin{shellcode}
+for f in *.txt; do
+    [ -f "$f" ] || continue
+    wc -l "$f"
+done
+
+case "$1" in
+    start)  echo "starting" ;&
+    run)    echo "running" ;;
+    stop)   echo "stopping" ;;
+    *)      echo "usage: $0 start|run|stop" ;;
+esac
+\end{shellcode}
+
+\code{case} 的三种终止符都支持：\code{;;} 结束整个 \code{case}，\code{;\&} 无条件执行下一个分支的 body，\code{;;\&} 继续测试后面的模式。函数里的 \code{return n}、被 \code{source}/\code{.} 执行的文件里的 \code{return n} 都会停在当前函数或当前被 source 的文件，不会误退出整个 shell；\code{break n}/\code{continue n} 可带层数。
+
+脚本文件可以直接作为参数执行，也可以 \code{source} 进当前 shell。前者在子进程里跑，变量改动不会回传；后者共享当前变量与当前目录，适合写配置片段。
+
+\section{一段完整的脚本}
+
+\begin{shellcode}
+cd /tmp
+rm -rf demo && mkdir -p demo/logs
+cd demo
+printf "b\na\nc\n" > list.txt
+sort list.txt | uniq | tee sorted.txt
+grep -c a sorted.txt
+ls -l | tail -n 2
+find . -maxdepth 1 -name "*.txt" | sort
+ready=$(test -f sorted.txt && echo yes)
+echo "file ready: $ready"
+cat <<EOF
+summary: $(wc -l < sorted.txt) lines, home is $HOME
+EOF
+\end{shellcode}
+
+输出（本机实测）：
+
+\begin{shellcode}
+a
+b
+c
+1
+-rw-r--r-- 1 1001 513   6 ... sorted.txt
+./list.txt
+./sorted.txt
+file ready: yes
+summary: 3 lines, home is /c/Users/YunFanBai
+\end{shellcode}
+
+这段脚本同时用到管道、\code{tee}、\code{grep -c}、\code{find}、命令替换、\code{test}、here document 与算术展开，可以作为发布前冒烟检查的最小集合。
+
+\section{中文帮助系统}
+
+\code{help} 与 \code{man} 由同一张表驱动，共 141 条（103 个 applet 加 38 个内建），每条包含名称、用法、说明、选项、与 Linux 的差异、参见。
+
+\begin{shellcode}
+help                 # 按“内建 / 外部命令”分组，列出全部命令的中文摘要
+help ls              # 单条摘要 + 用法，并提示用 man 看全文
+man ls               # 完整手册页
+man -k 目录           # 全文关键词搜索（名称、摘要、说明、选项都参与）
+man --verify         # 自检：数量、缺页、重名
+\end{shellcode}
+
+\code{man ls} 的实际输出形如：
+
+\begin{quote}\small\ttfamily
+名称\\
+\hspace*{1em}ls - 列出目录内容\\[2pt]
+用法\\
+\hspace*{1em}ls [-1aAldrStShFpRC] [文件...]\\[2pt]
+说明\\
+\hspace*{1em}不带参数时列出当前目录内容；终端下按窗口宽度分多列，重定向时分每行一个。
+\end{quote}
+
+\code{man --verify} 输出 \code{141 条（applet 103 + 内建 38），无重复}，并作为用例 \code{MAN-007/008} 参与回归——新增命令忘了写手册页，测试会直接失败。
+
+\section{sudo 与 su：提权}
+
+\begin{shellcode}
+sudo echo hello              # 首次要求输入当前 Windows 账户密码，成功后缓存 300 秒
+sudo -l                      # 查看守护进程状态、当前会话与缓存剩余时间
+sudo -k                      # 立即撤销本会话的令牌
+sudo -- whoami               # -- 之后按原样传给要执行的命令
+su                           # 同一套密码校验，令牌不过期，进入 root 会话
+su -c "rm -rf /c/Windows/old"  # 只跑一条，不改变当前 shell
+su -k                        # 退出 root 会话
+\end{shellcode}
+
+第一次 \code{sudo} 会让守护进程校验密码（输入不回显，读入后立即用 \code{SecureZeroMemory} 擦除）。校验调用 Windows 的登录接口 \code{LogonUserW}：用户名含 \code{@} 或反斜杠时按 UPN/域账户处理，否则先试本机 \code{.} 再试 \code{NULL}（域）；每种域先 \code{INTERACTIVE}，被拒（1385）再试 \code{NETWORK}，遇到 \code{ERROR\_LOGON\_FAILURE} 立即停止，避免在多个域之间重试把账户锁掉。失败时守护进程把 Win32 码回传，客户端据此给出“密码错误”“账户被禁用”“密码过期”等具体提示。
+
+成功后发一个会话令牌：\code{sudo} 300 秒内复用，过期后重新问密码；\code{su} 的令牌不设上限，直到 \code{su -k} 或退出 shell。认证通过还要过授权：令牌必须属于 \code{BUILTIN\textbackslash Administrators}，或该账户列在 \code{\%ProgramData\%\textbackslash WinShell\textbackslash sudoers.txt} 里（一行一个账户名或 SID）。连续失败 5 次锁定 60 秒，每次成功、失败、被拒都写审计日志。
+
+\code{sudo} 与 \code{su} 执行命令的方式都不是“给当前进程提权”，而是让守护进程另起一个 \file{winshell.exe -c "命令"} 子进程。客户端会在命令行前面加上 \code{cd '当前目录'}，所以相对路径仍然落在原目录；变量、函数、别名不会带过去，需要保留时显式传参或用绝对路径。
+
+\subsection{不静默提权}
+
+第一次提权必须显式写 \code{sudo}（或先 \code{su}）；没有令牌时，需要管理员权限的命令只在当前用户身份下执行，ACL 拒绝就按 GNU 措辞报错，并提示一次：
+
+\begin{shellcode}
+提示：该操作需要更高权限，请改用 sudo（或用 su 进入 root 会话）
+mkdir: cannot create directory '/c/Windows/x': Permission denied
+\end{shellcode}
+
+拿到 sudo/su 令牌后，规则改为“与 root shell 一致”：\code{chmod}、\code{chown}、\code{chgrp}、\code{cp}、\code{mv}、\code{rm}、\code{rmdir}、\code{mkdir}、\code{touch}、\code{ln}、\code{link}、\code{unlink}、\code{truncate}、\code{shred}、\code{pkill}、\code{killall}、\code{nice}、\code{renice} 在分派前就直接交给 SYSTEM 守护进程执行，不再先试本地 ACL。这样同一条命令在普通会话与 root 会话里只有一条执行路径，不会出现“这里能跑、那里不能跑”。
+
+\code{kill} 是唯一的例外：它要解析本 shell 的 \code{\$!} 与 \verb|%1| 作业表，不能无条件外发；applet 先处理本地作业，只有 \code{OpenProcess} 报 \code{ACCESS\_DENIED} 时才把同一条命令转给守护进程。
+
+\code{dd}、\code{tee}、\code{split}、\code{sed -i} 不在自动转发名单里：它们可能在失败前已经写了一半，整条重跑等于重复写入（追加语义会翻倍），需要显式 \code{sudo}。
+
+\section{退出码}
+
+\begin{table}[H]
+\centering\small
+\caption{退出码约定}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{值} & \textbf{含义} & \textbf{说明} \\
+\midrule
+0 & 成功 & 与 bash 一致 \\
+1 & 一般失败 & 命令自身判断（如 \code{grep} 无匹配、\code{cmp} 不同） \\
+2 & 用法错误 & 选项非法、参数缺失 \\
+126 & 找到但不可执行 & 权限不足或被拒绝 \\
+127 & 命令不存在 & \code{trap} 之类已删除的命令也走这里 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\code{\$?} 取上一条命令的状态；\code{\&\&} 与 \code{||} 依此短路；管道取最后一环的状态（未开启 \code{pipefail}，与 bash 默认一致）。
+
+\section{与 bash 的差异速查}
+
+\begin{table}[htbp]
+\centering\small
+\caption{刻意的差异（完整清单见 《工程手册》第 4 章）}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{4.6cm} X@{}}
+\toprule
+\textbf{项目} & \textbf{表现与原因} \\
+\midrule
+\code{trap} & 不提供，返回 127。Windows 没有 POSIX 信号，硬做只能骗人 \\
+\code{ps} 的 \code{TTY} 列 & 固定 \code{?}；Windows 无控制终端概念，\code{TIME} 列是真实累计时间 \\
+\code{id}/\code{groups}/\code{stat}/\code{ls -l} & uid/gid 由 SID 末级 RID 单项映射（本机 \code{YunFanBai}→1001，主组 \code{None}→513）；一台机器一个身份，\code{id <user>} 与 \code{-Z} 不可实现 \\
+\code{umask} & 只有 owner-write 位能落地（掩码含 \code{0200} 时新文件只读）；\code{umask -S} 仍按标准渲染 \\
+\code{ln -s} & 需要开发者模式或管理员；无权限时文件目标降级为硬链接并告警，目录目标直接报错 \\
+\code{sh -c} & 同进程状态副本而非 fork，没有独立 PID 与作业控制 \\
+\code{sed}/\code{grep} & 仍会读完整个输入流；\code{cat}/\code{yes}/\code{head}/\code{wc} 已增量，可被 \code{head} 提前截断 \\
+\code{<(...)}、\code{[[ ]]}、\code{(( ))} & 未实现（\code{\$(( ))} 求值本身可用） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ================================================================ 第 6 章

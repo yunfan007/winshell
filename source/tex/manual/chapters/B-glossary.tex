@@ -1,0 +1,23 @@
+\chapter{术语}
+
+\begin{table}[htbp]
+\centering\small
+\caption{术语表}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{术语} & \textbf{含义} \\
+\midrule
+applet & 编进 \file{winshell.exe} 的命令实现；与内建命令的区别是它不能改变 shell 自身状态 \\
+内建命令 & 在 shell 进程内执行、能改变 shell 状态的命令（\code{cd}、\code{export}、\code{jobs}） \\
+AST & 抽象语法树；这里的节点是 \code{list}、\code{pipeline}、\code{cmd}、\code{word} \\
+ARC & 引用计数；本项目用它管理结构化对象，配弱引用破环 \\
+UAF & 释放后使用（use after free），读或写已释放内存 \\
+墓碑 & 记录已释放地址的表，用于按地址识别重复释放而不解引用 \\
+试验删除 & 一种环回收算法：先假设环内对象都死，再看谁还能从外部到达 \\
+帧 & 函数调用的 \code{local} 变量快照，返回时整体恢复 \\
+差分测试 & 同一输入在参照实现（bash / GNU）与待测实现下比较输出 \\
+守护进程 & 以 SYSTEM 常驻、通过命名管道接受提权请求的 \file{winshelld.exe} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+

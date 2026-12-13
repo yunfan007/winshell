@@ -1,0 +1,68 @@
+\chapter{优点与局限}
+
+\section{优点}
+
+\begin{enumerate}
+  \item \term{轻。}发布物是单个 exe，复制过去就能用；没有运行时 DLL、没有目录树、没有必须常驻的服务（守护进程是可选的提权组件，不装也能用全部非提权功能）。
+  \item \term{语义是逐项对齐过的。}开发期把关键语法和命令选项分别交给 Git bash 与 GNU 工具做差分，发现差异就修代码或明确写进“不支持”清单；这里不报一个容易过期的用例总数，具体边界以第 5、6 章为准。
+  \item \term{内存问题被当成工程问题。}三档检测器、ARC 弱引用和受管句柄把“泄漏、双释放、UAF”变成可观测的计数；发布前在压力路径上要求 \code{live=0, bad=0}。它不能证明所有输入都安全，但能把最常见的错误在开发期拦住。
+  \item \term{该删的删了。}\code{trap} 没有信号机制支撑，就删掉并返回 127，而不是接一个假实现。这条原则让“命令表”可信：表里有的，基本都能真做事。
+  \item \term{中文帮助与实现同源。}手册页由同一张表驱动 \code{help} 与 \code{man}，可用 \code{man --verify} 检查缺页与重名；使用方式接近 Linux 的 \code{man}，但内容是为 Windows 写的，明确标注哪些字段是映射值。
+  \item \term{提权路径完整。}不需要每次右键“以管理员身份运行”，也不需要自己写 Windows 服务：登录后由计划任务拉起 SYSTEM 守护进程，密码只在首次输入、sudo 令牌 300 秒、su 可保持到退出、全程审计、失败锁定。
+\end{enumerate}
+
+\section{局限}
+
+\subsection{语义上不可达}
+
+\begin{itemize}
+  \item \textbf{信号}：Windows 没有 POSIX 信号，\code{trap} 与“可捕获的 \code{kill -TERM}”无法实现；\code{kill} 对后台作业先发协作取消（\code{sleep}/\code{yes} 会正常返回并释放自己的对象图），500 毫秒不退才强杀，对外部进程则是 \code{TerminateProcess}。
+  \item \textbf{fork 与进程组}：没有 \code{fork}，管道每段是“同进程内的状态副本”，\code{sh -c} 也不是新进程。因此子 shell 看不到自己的独立 PID，\code{fg}/\code{bg} 不能真正挂起/恢复，作业控制是简化版。
+  \item \textbf{权限模型}：一台机器一个身份，uid/gid 与组名做\emph{单项映射}（固定 1000 / 100 / \code{users}），用户名取当前账户；没有 setuid，没有内核强制的九位权限。模式位靠数据流记录（见 6.3 节），语义可见、可回读，但不参与内核的访问判定——真正拦写入的仍只有只读属性。
+  \item \textbf{进程替换}：\code{<(...)} 与 \code{>(...)} 未实现，按语法错误处理。用临时文件“假装”一个 \code{/dev/fd} 会改变流式语义，所以在拿到命名管道方案之前宁可明确不支持。
+  \item \textbf{调度优先级}：\code{nice} 接受 \code{-n} 并原样执行命令，实际优先级不变；Windows 没有 nice 值这一层抽象。
+  \item \textbf{命令路径缓存}：\code{hash} 永远报告空表（\code{hash: hash table empty}），执行时每次沿 \code{PATH} 重新查找；\code{-r} 是合法空操作。
+  \item \textbf{资源上限}：\code{ulimit} 未提供，Windows 的进程资源由内核配额决定，没有逐进程可调的 POSIX 上限。
+  \item \textbf{控制终端}：\code{ps} 的 \code{TTY} 只能是 \code{?}；没有 \code{/dev/tty} 的等价物，依赖终端身份的程序行为会不同。
+\end{itemize}
+
+\subsection{实现上的取舍}
+
+\begin{itemize}
+  \item \code{sed} 与 \code{grep} 仍读完整输入流，遇到无限输入会被截断而不是提前退出；\code{cat}/\code{yes}/\code{head}/\code{wc} 已增量。
+  \item \code{alias} 只在交互模式展开（与 bash 的非交互行为一致，但容易被误解）。
+  \item \code{<(...)} 进程替换、\code{[[ ]]}、\code{(( ))} 语句形式未实现；\code{\$(( ))} 求值本身完整可用。
+  \item \code{fmt} 用代价最优的动态规划断行（各行到 goal 的平方偏差最小），GNU 自己的贪心在某些极端宽度下会给出不同断点；行宽上限仍然一致。
+  \item 符号链接在无权限时降级为硬链接并告警——这是“能用”与“语义正确”之间的妥协，手册里明说。
+  \item 未知短选项的严格度不统一：一部分 applet 像 GNU 一样报 \code{invalid option} 并以 2 退出，另一部分（历史遗留）仍静默忽略。选项表是逐命令手写的，没有拿 usage 字符串做数据驱动的统一校验——宁可漏报，也不愿把合法选项误拒。
+\end{itemize}
+
+\subsection{规模与生态}
+
+103 个 applet 覆盖的是高频命令，不是全部。GNU 的 coreutils、findutils、procps、diffutils 合起来有三百多个入口，这里做了三分之一强；\code{awk} 没有（\code{sed} 提供常用子集），\code{perl}、\code{vim}、\code{git} 这类要靠外部程序（\code{PATH} 里的照常能调）。也没有包管理器、插件体系、语法高亮补全、脚本调试器——它是一个 shell，不是一个发行版。
+
+\subsection{安全边界}
+
+\code{sudo} 的目标是“收窄随手提权的路径”，不是“抵御已提权的攻击者”。能写安装目录、能改计划任务、能以同用户身份读进程内存的攻击者都能绕过它。这一点在第 8.5 节写清楚了，不假装。
+
+\section{适用与不适用}
+
+\begin{table}[H]
+\centering\small
+\caption{选型建议}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{4.2cm} X@{}}
+\toprule
+\textbf{场景} & \textbf{建议} \\
+\midrule
+日常在 Windows 上敲 \code{ls}/\code{grep}/\code{find} & 适合；启动快、中文路径无坑 \\
+把 Linux 上的运维脚本搬过来 & 适合中低复杂度；涉及 \code{trap}、\code{awk}、进程组的要先改 \\
+CI 或构建脚本里的批处理 & 适合；单文件、可复制、退出码规范 \\
+需要完整 POSIX 语义 & 不适合，用 WSL2 \\
+需要 GNU 扩展选项（\code{sed -z}、\code{grep -P}） & 不适合，或改用 Git bash \\
+为团队提供可控的管理员执行入口 & 适合；有审计、白名单与锁定 \\
+图形界面应用 & 不适合，这是控制台程序 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ================================================================ 第 13 章

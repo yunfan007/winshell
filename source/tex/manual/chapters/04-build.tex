@@ -1,0 +1,183 @@
+\chapter{编译方法}
+
+\section{环境准备}
+
+需要三样东西，缺一不可：
+
+\begin{enumerate}
+  \item \textbf{Visual Studio 2022}，安装时勾选“使用 C++ 的桌面开发”（提供 \code{cl.exe}、链接器与 C 运行库）；
+  \item \textbf{Windows SDK}（随 VS 安装，提供 \code{rc.exe} 与系统库）；
+  \item \textbf{PowerShell 7}（\code{pwsh}），\file{build.ps1} 依赖 7.x 的语法。
+\end{enumerate}
+
+验证：
+
+\begin{shellcode}
+where.exe cl      # 找不到是正常的，build.ps1 会自己导入 vcvars 环境
+pwsh -v           # 需要 7.x
+vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+\end{shellcode}
+
+\code{vswhere.exe} 固定位于 \wpath{C:\Program Files (x86)\Microsoft Visual Studio\Installer} 目录下，\file{build.ps1} 用它定位最新的 VS 安装，再读 \code{vcvars64.bat} 的环境变量（不启动子 shell 常驻，而是把 \code{set} 的输出逐行导入当前进程），因此不会污染用户的终端。
+
+\section{一步构建}
+
+\begin{shellcode}
+cd F:\个人项目\本地程序\WinShell\source
+pwsh -NoProfile -File .\build.ps1
+\end{shellcode}
+
+成功时输出两行 \code{[build] ok}，产物为：
+
+\begin{table}[H]
+\centering\small
+\caption{构建产物}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{产物} & \textbf{体积} & \textbf{说明} \\
+\midrule
+\file{build/winshell.exe} & 约 0.67 MiB & 主程序，含图标与 \code{VERSIONINFO}，链接 6 个系统库 \\
+\file{build/winshelld.exe} & 161,792 B & 提权守护进程，独立 \code{main()}，只进自身源码 \\
+\file{build/obj/*.obj} & — & 中间产物，可安全删除 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{交互式构建中心}
+
+不想记参数时，直接运行 \file{build-menu.ps1}。它用键盘菜单把四类工作放在一起：主程序与守护进程、安装包、说明书、Lean 证明。
+
+\begin{shellcode}
+pwsh -NoProfile -File .\build-menu.ps1
+\end{shellcode}
+
+菜单里用 \code{↑/↓} 移动，\code{Space} 或数字键 \code{1--4} 勾选，\code{A} 全选，\code{N} 全不选，\code{C} 在 release/debug/asan 之间切换，\code{Enter} 开始，\code{Q} 或 \code{Esc} 退出。安装包会自动依赖主程序；debug/asan 下安装包不可用，菜单会把它标成 \code{[!]} 并自动取消。
+
+需要自动化时使用非交互参数：
+
+\begin{shellcode}
+pwsh -NoProfile -File .\build-menu.ps1 -All
+pwsh -NoProfile -File .\build-menu.ps1 -Only shell,installer
+pwsh -NoProfile -File .\build-menu.ps1 -Only manual -Config release
+\end{shellcode}
+
+\section{build.ps1 做了什么}
+
+\begin{enumerate}
+  \item \term{定位工具链}：\code{vswhere} 找 VS，选 \code{vcvars64.bat}（x86 时用 \code{vcvars32.bat}）；若当前环境没有 \code{cl.exe}，导入 vcvars 输出的环境变量。
+  \item \term{收集源文件}：递归扫 \file{src} 下的 \code{*.c}，按完整路径排序（保证编译顺序稳定，便于比对日志）。\file{src/daemon} 下的文件单独成组，因为守护进程有自己的 \code{main()}；\file{src/wire} 同时进两个目标。
+  \item \term{编译资源}：\code{Find-Rc} 先在 \code{WindowsSdkBinPath} 里找 \code{x64/rc.exe}，找不到就扫 \wpath{C:\Program Files (x86)\Windows Kits\10\bin}，二者都失败时直接报错——宁可构建失败，也不要产出一个没有图标的 exe。
+  \item \term{编译主程序}：一次 \code{cl.exe} 调用传入全部源文件（不做增量，32 个文件全量编译约十几秒），\code{/Fo} 指向 \file{obj}，链接阶段加入 \file{app.res} 与系统库。
+  \item \term{编译守护进程}：同样的编译选项，源文件换成 \file{daemon} 加 \file{wire}，链接 \file{daemon.res}。
+  \item \term{ASan 特例}：\code{-Config asan} 时自动切到 x86（本机只装了 32 位 ASan 运行库），并把 \file{clang_rt.asan_dynamic-i386.dll} 复制到产物旁边，否则 exe 起不来。
+\end{enumerate}
+
+\section{编译选项逐条解释}
+
+\begin{table}[htbp]
+\centering\small
+\caption{release 构建的编译与链接选项}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{选项} & \textbf{作用与原因} \\
+\midrule
+\code{/std:c11} & 用 C11（含 \code{\_Static\_assert}、匿名联合、\code{stdint.h}），不启用 MSVC 的 C23 预览语义 \\
+\code{/utf-8} & 源文件与执行字符集都按 UTF-8 解析；不加这项，源码里的中文手册文本会被按 GBK 解释成乱码 \\
+\code{/W4} & 四档警告；可另用 \code{cl /analyze} 做静态检查 \\
+\code{/permissive-} & 关闭 MSVC 的宽松模式，提早暴露不符合标准的写法 \\
+\code{/external:W0} & 压掉系统头文件里的告警（否则 \code{consoleapi.h} 的 SAL 注解会淹没有效信息） \\
+\code{/wd4100} & 关掉“未使用形参”：applet 统一签名需要接收 \code{argc/argv/env}，用不到也必须占位 \\
+\code{/DUNICODE /D_UNICODE} & 让 \code{TCHAR} 系列宏展开成 \code{W} 版本；源码里仍显式写 \code{*W} 函数，这项只是兜底 \\
+\code{/DWIN32\_LEAN\_AND\_MEAN} & 不引入 \code{winsock.h} 等无关头，缩短编译时间、减少宏污染 \\
+\code{/O2 /GL} & 速度优先的内联与全程序优化；\code{/LTCG} 在链接期跨文件内联，实测让 \code{wc} 的内层循环少一次间接调用 \\
+\code{/GS /guard:cf} & 栈保护与控制流保护，属于零成本或近零成本的加固 \\
+\code{/OPT:REF /OPT:ICF} & 去掉未引用函数、合并相同函数体；不这么做，103 个 applet 的公共前缀会重复占空间 \\
+\code{/MD} & 动态链接 CRT；换成 \code{/MT} 体积会增加约 200 KB，且与 \code{/fsanitize=address} 不兼容 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+debug 配置换成 \code{/Od /MDd /Zi /RTC1}（运行期检查未初始化变量、栈帧损坏），asan 配置换成 \code{/Od /MD /Zi /fsanitize=address}。三者的产物分别落在 \file{build}、\file{build/debug-x64}、\file{build/asan-x86}，互不覆盖。
+
+\section{手工编译}
+
+不想用脚本时，开着“x64 Native Tools Command Prompt for VS 2022”执行：
+
+\begin{shellcode}
+rc /nologo /fo build\obj\app.res assets\app.rc
+
+cl /nologo /std:c11 /utf-8 /W4 /permissive- /Iinclude ^
+   /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE /O2 /MD /GL ^
+   src\main.c src\core\*.c src\applets\*.c src\wire\*.c ^
+   /Fe:build\winshell.exe /link /LTCG /OPT:REF /OPT:ICF ^
+   build\obj\app.res advapi32.lib bcrypt.lib user32.lib shell32.lib ole32.lib version.lib
+\end{shellcode}
+
+守护进程同样的选项，源文件换成 \wpath{src\daemon\*.c} 加 \wpath{src\wire\*.c}，资源换成 \file{daemon.res}，链接 \code{advapi32.lib bcrypt.lib shell32.lib}。
+
+\section{图标与版本资源}
+
+图标不是“随便放个 ico”，它涉及三个容易踩的坑，全部已在脚本里处理：
+
+\begin{enumerate}
+  \item \warn{rc.exe 打不开含非 ASCII 的路径}。仓库位于 \wpath{F:} 盘的“个人项目”目录下，把绝对路径写进 \code{.rc} 或作为命令行参数传给 \code{rc.exe}，它会打印半截路径后报 “could not open”。主程序因此用相对路径（工作目录即仓库根）；Rust 侧则把 \code{.rc}、\code{.ico}、\code{.res} 全部复制到 \code{\%TEMP\%\textbackslash winshell-installer-res} 再编译。
+  \item \warn{.rc 里的反斜杠要写两个}。写成 \code{"assets\textbackslash icon.ico"} 会被资源编译器当成 C 转义，\code{\textbackslash t}、\code{\textbackslash n} 直接吃掉字符，实际路径变成 \code{Localemp} 之类，报错信息还极具误导性。
+  \item \warn{资源 id 必须是数字}。写成 \code{APPICON ICON ...} 虽然能编进去，但资源管理器“详细信息”页读不到版本块；统一用 \code{1 ICON} 与 \code{1 VERSIONINFO}。
+\end{enumerate}
+
+重新生成图标（换图后执行一次）：
+
+\begin{shellcode}
+python .\scripts\make_icon.py
+\end{shellcode}
+
+脚本读 \file{assets/icon-source.png}，用标准库实现 PNG 解码（8 位、非隔行、过滤器 0--4）、box 滤波缩放与 ICO 封装，输出 \file{assets/winshell.ico}（16/32/48/64 的 32 位 BMP 条目加 256 的 PNG 条目，共 122,628 B）、\file{assets/winshell.png}、\file{assets/winshell-64.png} 与 \file{installer/assets/icon_rgba.bin}（64×64 RGBA，给 egui 当窗口图标）。
+
+\section{构建安装程序}
+
+\begin{shellcode}
+cd installer
+cargo build --release --offline
+\end{shellcode}
+
+依赖（\file{eframe}/\file{egui} 0.29、\file{winreg} 0.56、\file{windows-sys} 0.61）已在本机 cargo 缓存里，因此可以离线构建；首次在别的机器上构建需要去掉 \code{--offline} 让它拉取。\file{build.rs} 在编译期做两件事：把 64×64 RGBA 转成 Rust 常量（\code{include\_bytes!}），以及生成 \code{.rc}、调 \code{rc.exe}、通过 \code{cargo:rustc-link-arg-bins} 把 \code{.res} 塞给链接器。产物 \file{installer/target/release/winshell-installer.exe} 约 4.54 MiB（4,756,480 B），已内嵌主程序与守护进程，可单文件分发。界面的刻度、色板与实测对比度另见《工程手册》第 6 章。
+
+\section{构建配置矩阵}
+
+\begin{table}[H]
+\centering\small
+\caption{三种构建配置}
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+\textbf{配置} & \textbf{选项} & \textbf{产物目录} & \textbf{用途} \\
+\midrule
+\code{release} & \code{/O2 /GL /GS /guard:cf} + LTCG & \file{build} & 发布；全量回归与性能测试都跑这一份 \\
+\code{debug} & \code{/Od /MDd /Zi /RTC1} & \file{build/debug-x64} & 单步调试、看变量；RTC 能抓未初始化读取 \\
+\code{asan} & \code{/fsanitize=address}（x86） & \file{build/asan-x86} & 与自建检测器交叉验证；需要旁边的 ASan 运行库 DLL \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+ASan 走 32 位不是偏好而是现实：本机 MSVC 只带了 \code{i386} 的 ASan 运行库，x64 目标链接会失败。32 位下地址空间只有 4 GB，因此 ASan 只用于跑功能回归，不用于大文件压力测试。
+
+\section{常见构建故障}
+
+\begin{table}[H]
+\centering\small
+\caption{构建期的典型错误与处置}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{5.2cm} X@{}}
+\toprule
+\textbf{现象} & \textbf{原因与处置} \\
+\midrule
+\code{vswhere not found} & 没装 Visual Studio 或只装了 Build Tools 且路径不同；改 \file{build.ps1} 顶部的 \code{\$vswhere} 常量 \\
+\code{MSVC x64 toolset not installed} & VS 安装时没勾“使用 C++ 的桌面开发”；用 VS Installer 补装 \\
+\code{rc.exe not found} & 缺 Windows SDK；装 SDK 或设置 \code{WindowsSdkBinPath} 环境变量 \\
+\code{could not open ... .ico}（路径被截断） & 触发了非 ASCII 路径问题；确认是从仓库根目录调用脚本，或按 4.6 节复制到 \code{\%TEMP\%} \\
+链接时报 \code{unresolved external symbol __asan\_*} & 用 x64 编 asan；改 \code{-Arch x86} 或直接用 \code{-Config asan} 让它自动切换 \\
+exe 双击闪退（asan 构建） & 缺少 \file{clang_rt.asan_dynamic-i386.dll}；从 MSVC 目录复制到 exe 旁边 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ================================================================ 第 5 章
+

@@ -1,0 +1,114 @@
+\chapter{提权子系统}
+
+\section{问题}
+
+Windows 没有 \code{setuid} 位，也没有“临时把当前进程变成管理员”的接口。常见的替代方案各有缺陷：让用户右键“以管理员身份运行”（每次都要确认，且新进程丢失当前目录与变量）、装一个 Windows 服务（需要写服务控制逻辑、开机即常驻）、或者干脆不做（让用户在需要时自己开管理员终端）。
+
+这个项目选的是第四条：一个\textbf{以 SYSTEM 身份常驻、只通过命名管道接受请求}的守护进程。用户侧仍然是普通权限，只有被明确授权的那条命令会以管理员身份在另一个进程里执行。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\small\sffamily,>=Stealth,
+  p/.style={draw=wsRule,fill=wsLight,rounded corners=2pt,inner sep=7pt,align=center,
+            line width=0.5pt,text width=2.55cm},
+  a/.style={->,line width=0.7pt,draw=wsTealDeep}]
+\node[p] (cli) {\textbf{winshell.exe}\\ 用户 · 中等完整性};
+\node[p,right=2.7cm of cli] (d) {\textbf{winshelld.exe}\\ SYSTEM 常驻};
+\node[p,right=2.7cm of d] (run) {\textbf{winshell -c}\\“命令”\\[-1pt]{\scriptsize 管理员子进程}};
+\draw[a] (cli) -- node[above=1pt,font=\scriptsize\color{wsGray}]{命名管道} (d);
+\draw[a] (d) -- node[above=1pt,font=\scriptsize\color{wsGray}]{CreateProcessAsUser} (run);
+\end{tikzpicture}
+\caption{sudo 的三方关系：用户进程只发请求，守护进程负责认证与起子进程}
+\end{figure}
+
+三个约束贯穿这条链路：管道 DACL 只放行 SYSTEM、管理员组与已认证用户；sudo 令牌 300 秒、su 令牌不过期；同一账户连续失败 5 次锁定 60 秒。三者都在守护进程一侧执行，客户端无法绕过。
+
+\section{组件}
+
+\begin{table}[H]
+\centering\small
+\caption{提权相关文件}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{文件} & \textbf{职责} \\
+\midrule
+\file{src/core/sudo.c} & 内建 \code{sudo} 与 \code{su}：解析选项、读密码（无回显、立即擦除）、持有令牌、把命令交给客户端层 \\
+\file{src/core/elevate.c} & 管道客户端：连接、校验服务端身份、发请求、收应答 \\
+\file{src/wire/wire.c} & 帧编解码（客户端与守护进程共用同一份，避免两边理解不一致） \\
+\file{src/daemon/winshelld.c} & 守护进程：建管道、认证、会话、起子进程、写审计、锁定策略 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{协议}
+
+每一帧是 \code{uint16 op} 加 \code{uint32 length} 加负载，负载上限固定，避免对端声明一个巨大长度把内存吃光。op 共 10 个：
+
+\begin{table}[H]
+\centering\small
+\caption{协议操作码}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{op} & \textbf{名称} & \textbf{用途} \\
+\midrule
+1 / 2 & \code{PING} / \code{PONG} & 存活探测；\code{sudo -l} 与安装程序的 \code{--check} 都用它 \\
+3 / 4 & \code{AUTH} / \code{AUTH\_REPLY} & 递交账户名、密码与 TTL（0 = 永久），取回 32 字节会话令牌；失败带 Win32 码 \\
+5 / 6 & \code{RUN} / \code{RUN\_REPLY} & 带令牌提交命令行，返回退出码与输出 \\
+7 / 8 & \code{QUIT} / \code{QUIT\_REPLY} & 撤销令牌（\code{sudo -k}） \\
+9 / 10 & \code{STATUS} / \code{STATUS\_REPLY} & 查询守护进程状态、剩余缓存时间 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+令牌是 32 字节随机数，由守护进程用 \code{BCryptGenRandom} 生成，只存在内存里，进程重启即失效。
+
+\section{认证与授权流程}
+
+\begin{enumerate}
+  \item 客户端连接 \code{\textbackslash\textbackslash.\textbackslash pipe\textbackslash winshell-elevate}。管道由守护进程以 \code{FILE\_FLAG\_FIRST\_PIPE\_INSTANCE} 创建，因此谁先占坑谁就是服务端，恶意进程无法抢先伪装。
+  \item 客户端反查服务端：管道对端的进程映像必须是 \code{HKLM\textbackslash SOFTWARE\textbackslash WinShell:InstallDir} 下登记的 \file{winshelld.exe}，且令牌用户是 \code{S-1-5-18}（SYSTEM）。这一条防的是“假守护进程骗密码”。
+  \item 客户端发 \code{AUTH}：账户名 + 密码。守护进程用 \code{LogonUserW} 多域多登录类型校验，成功则按 TTL 生成令牌，检查该账户是否属于 \code{BUILTIN\textbackslash Administrators} 或列在 \code{sudoers.txt} 里。
+  \item 通过后回 \code{AUTH\_REPLY} 带令牌；客户端把它缓存在内存里；sudo 300 秒内不再要密码，su 直到撤销。
+  \item \code{sudo 命令} 发 \code{RUN}：令牌 + 命令行。守护进程复核令牌、把命令行交给 \file{winshell.exe -c}，用 \code{CreateProcessAsUser} 以管理员令牌启动，读走输出、回传退出码。
+  \item 每次请求（成功、失败、被拒）追加一行到 \code{\%ProgramData\%\textbackslash WinShell\textbackslash audit.log}：时间、账户、SID、命令、结果。
+\end{enumerate}
+
+\section{威胁模型}
+
+\begin{table}[H]
+\centering\small
+\caption{攻击面与对策}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{4.2cm} X X@{}}
+\toprule
+\textbf{威胁} & \textbf{对策} & \textbf{残余风险} \\
+\midrule
+恶意进程抢先建同名管道，冒充守护进程骗密码 & \code{FILE\_FLAG\_FIRST\_PIPE\_INSTANCE}；客户端校验服务端映像与 SYSTEM 身份 & 若攻击者已能替换安装目录下的 exe，则等同已提权 \\
+其他用户连接管道 & DACL 只放行 SYSTEM、管理员组与已认证用户；会话按 SID 隔离 & 同机管理员本来就有全权 \\
+暴力猜密码 & 连续失败 5 次锁定 60 秒；审计留痕 & 慢速喷洒仍可能，依赖账户策略 \\
+令牌被同机进程窃取 & 令牌只在客户端进程内存中，不落盘；进程退出即失效 & 同用户权限的进程可读内存，这是 Windows 的固有边界 \\
+被授权用户执行任意命令 & \code{sudoers.txt} 只决定“谁能用”，不限制“能用什么” & 与 Linux \code{sudo} 的默认行为一致，需要细粒度就用独立账户 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+这里没有假装“安全到无懈可击”：一个能写 \code{Program Files} 或能改计划任务的攻击者，本来就已经是管理员。设计目标是把“普通用户随手提权”的路径收窄成“必须知道密码、必须在白名单里、必须留下审计”。
+
+\section{运维与排障}
+
+\begin{table}[H]
+\centering\small
+\caption{常见问题}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{4.6cm} X@{}}
+\toprule
+\textbf{现象} & \textbf{检查} \\
+\midrule
+\code{sudo: 无法连接守护进程} & \code{winshell-installer.exe --check} 看计划任务与管道；任务被组策略禁用时需手动启动 \file{winshelld.exe} \\
+密码正确但提示未授权 & 账户不在管理员组且不在 \code{sudoers.txt}；\code{sudo -l} 会显示当前身份与判定结果 \\
+提示锁定 & 连续失败 5 次；等 60 秒，或重启守护进程清空计数 \\
+每次都要输密码 & sudo 令牌 300 秒、su 无超时；若守护进程刚重启，缓存必然为空 \\
+审计里出现陌生账户 & 说明有人在尝试；结合 \code{audit.log} 的时间与来源排查 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ================================================================ 第 9 章

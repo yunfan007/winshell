@@ -1,0 +1,44 @@
+\chapter{文件清单}
+
+\begin{shellcode}
+include/arc.h        引用计数接口
+include/ws.h         平台层接口
+include/shell.h      语法与执行接口
+include/regex.h      POSIX ERE 接口
+include/elevate.h    提权协议常量与接口
+
+src/core/util.c      分配器、字符串、编码、路径、IO、glob、时间
+src/core/arc.c       引用计数运行时
+src/core/handle.c    受管句柄
+src/core/vars.c      变量表
+src/core/lex.c       词法
+src/core/parse.c     语法
+src/core/expand.c    展开
+src/core/pat.c       模式匹配
+src/core/arith.c     算术
+src/core/funcs.c     函数与帧
+src/core/exec.c      执行
+src/core/builtins.c  38 个内建
+src/core/registry.c  103 个 applet 注册表
+src/core/helpers.c   行处理工具
+src/core/regex.c     ERE 引擎
+src/core/ident.c     SID 映射与 umask
+src/core/man.c       141 条中文手册
+src/core/sudo.c      sudo / su 内建
+src/core/elevate.c   提权客户端
+src/wire/wire.c      协议帧
+src/daemon/winshelld.c  守护进程
+
+src/applets/fs.c  text.c  text2.c  bin.c  hash.c
+src/applets/proc.c  proc2.c  extra.c  extra2.c  extra3.c
+
+assets/icon-source.png  winshell.ico  winshell.png  winshell-64.png
+assets/app.rc  daemon.rc
+scripts/make_icon.py  build.ps1  build-menu.ps1
+installer/src/main.rs  install.rs  sys.rs  build.rs
+tex/manual/            主文件、frontmatter、preamble 与 chapters/
+proof/WinShell/        Lean 4 通配匹配器模型与定理
+../README.md  ../LICENSE.md
+\end{shellcode}
+
+

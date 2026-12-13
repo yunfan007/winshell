@@ -1,0 +1,56 @@
+\chapter{代码规模与目录结构}
+
+\section{规模}
+
+\begin{table}[H]
+\centering\small
+\caption{代码规模（约数，按源码目录统计）}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{部分} & \textbf{文件数} & \textbf{说明} \\
+\midrule
+\file{src/core} & 19 & 词法、语法、展开、执行、ARC、平台层、手册查询 \\
+\file{src/applets} & 10 & 103 个命令，按领域分文件 \\
+\file{src/wire} 与 \file{src/daemon} & 2 & 协议帧与 SYSTEM 守护进程 \\
+\file{src/main.c} 与头文件 & 6 & 入口、交互循环、接口声明 \\
+\file{installer}（Rust） & 5 & 安装向导、注册表与计划任务、载荷封装 \\
+\file{tex/manual} & 多章 & 本手册的 LaTeX 源码，发布时编译为 PDF \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+源码树中不再保留测试目录：功能用例、差分脚本和内存压力脚本属于开发期工具，发布包只带程序、手册源码和最新构建产物。这样既避免把内部命令表暴露给用户，也避免“文档里写的路径在发行包里不存在”。
+
+\section{目录}
+
+\begin{shellcode}
+WinShell/
+  README.md               项目门面
+  LICENSE.md              DOCA 1.0 许可协议
+  source/                 源码与文档源码
+    build.ps1             构建脚本（vcvars / rc.exe / cl.exe）
+    build-menu.ps1        交互式构建中心
+    include/              arc.h  ws.h  shell.h  regex.h  elevate.h
+    src/
+      main.c              入口、交互循环、PS1
+      core/               19 个模块（见 3.2 节）
+      applets/            fs text text2 bin hash proc proc2 extra extra2 extra3
+      wire/wire.c         协议帧
+      daemon/winshelld.c  提权守护进程
+    assets/               图标源图、ico、app.rc、daemon.rc
+    installer/            Rust + egui 安装程序（build.rs 嵌图标与版本）
+    tex/manual/           本手册的主文件、frontmatter、preamble 与 chapters/
+    proof/                Lean 4 通配匹配器证明工程
+  build/                  只放最新发行产物（安装包与手册 PDF）
+\end{shellcode}
+
+\section{命名与纪律}
+
+\begin{itemize}
+  \item 前缀约定：\code{ws\_} 平台层、\code{sh\_} 语法层、\code{arc\_} 运行时、\code{sv\_}/\code{sb\_} 容器；applet 入口统一为 \code{int applet\_xxx(int argc, char **argv, shell *sh)}。
+  \item 单函数不超过 60 行、圈复杂度不超过 15；超了必须拆，拆出的函数要有准确名字。
+  \item 所有分配走 \code{xmalloc} 家族；所有 Win32 句柄走 \file{handle.c} 的受管句柄；所有结构化对象走 ARC。
+  \item 不用缩写命名（\code{tmp2}、\code{do\_it}、\code{buf1}），也不用“类”式命名模拟面向对象——C 里就是结构体加函数。
+\end{itemize}
+
+% ================================================================ 第 14 章

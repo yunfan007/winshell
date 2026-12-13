@@ -1,0 +1,130 @@
+%% WinShell 系列文档的共用版式与宏，由各书自己的 preamble 引入。
+% !TEX program = xelatex
+% WinShell 技术说明书 —— 用 XeLaTeX + ctex 编译
+\documentclass[UTF8,11pt,a4paper,fontset=windows,openany]{ctexbook}
+
+\usepackage{geometry}
+\geometry{left=2.6cm,right=2.6cm,top=2.9cm,bottom=2.7cm,headsep=0.7cm,footskip=1.1cm}
+
+\usepackage{xcolor}
+\definecolor{wsTeal}{HTML}{0E7C7B}
+\definecolor{wsTealDeep}{HTML}{0A5C5A}
+\definecolor{wsDark}{HTML}{14313A}
+\definecolor{wsGray}{HTML}{5B6B70}
+\definecolor{wsLight}{HTML}{F1F6F6}
+\definecolor{wsRule}{HTML}{CBDCDB}
+\definecolor{wsWarn}{HTML}{B3541E}
+
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{caption}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit,backgrounds}
+\usepackage[unicode,bookmarksnumbered,bookmarksopen,colorlinks=true,
+            linkcolor=wsTealDeep,urlcolor=wsTealDeep,citecolor=wsTealDeep]{hyperref}
+\usepackage{microtype}
+\setCJKmonofont{SimSun}[BoldFont=SimHei]
+\usepackage{underscore}
+\usepackage{indentfirst}
+\usepackage{float}
+\renewcommand{\arraystretch}{1.28}
+
+\providecommand{\wsbookname}{WinShell 文档}
+% ---------------------------------------------------------------- 版式
+\ctexset{
+  chapter/name = {第,章},
+  chapter/number = \arabic{chapter},
+  part/name = {,},
+}
+\titleformat{\chapter}[block]
+  {\normalfont\sffamily\bfseries\color{wsDark}\Large}
+  {\colorbox{wsTeal}{\color{white}\sffamily\bfseries\,\thechapter\,}\hspace{0.9em}}
+  {0pt}{\LARGE}
+  [\vspace{6pt}{\color{wsRule}\titlerule[1.1pt]}]
+\titlespacing*{\chapter}{0pt}{6pt}{22pt}
+
+\titleformat{\section}
+  {\normalfont\sffamily\bfseries\color{wsDark}\large}
+  {\thesection}{0.8em}{}
+  [\vspace{2pt}{\color{wsRule}\titlerule[0.7pt]}]
+\titlespacing*{\section}{0pt}{16pt}{8pt}
+
+\titleformat{\subsection}
+  {\normalfont\sffamily\bfseries\color{wsTealDeep}\normalsize}
+  {\thesubsection}{0.7em}{}
+\titlespacing*{\subsection}{0pt}{12pt}{4pt}
+
+\titleformat{\subsubsection}
+  {\normalfont\sffamily\bfseries\color{wsGray}\normalsize}
+  {}{0pt}{}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\color{wsGray}\wsbookname}
+\fancyhead[R]{\footnotesize\sffamily\color{wsGray}\nouppercase{\leftmark}}
+\fancyfoot[C]{\footnotesize\sffamily\color{wsGray}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{wsRule}\leaders\hrule height \headrulewidth\hfill}}
+\renewcommand{\footrulewidth}{0pt}
+\setlength{\headheight}{22pt}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\footnotesize\sffamily\color{wsGray}\thepage}\renewcommand{\headrulewidth}{0pt}}
+
+\captionsetup{font=small,labelfont={bf,color=wsDark},labelsep=quad,skip=6pt}
+\setlist{itemsep=2pt,topsep=3pt,parsep=0pt,leftmargin=1.7em}
+\setlength{\parskip}{3pt}
+\setlength{\emergencystretch}{3em}
+\raggedbottom
+\linespread{1.28}
+
+% ---------------------------------------------------------------- 代码
+\lstdefinestyle{wscode}{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{wsLight},
+  frame=none,xleftmargin=10pt,xrightmargin=6pt,
+  framexleftmargin=6pt,framexrightmargin=2pt,
+  columns=fullflexible,keepspaces=true,breaklines=true,
+  showstringspaces=false,upquote=true,
+  aboveskip=8pt,belowskip=8pt,
+  commentstyle=\color{wsGray}\itshape,
+  keywordstyle=\color{wsTealDeep}\bfseries,
+  stringstyle=\color{wsWarn},
+}
+\lstnewenvironment{shellcode}[1][]{\lstset{style=wscode,#1}}{}
+\lstnewenvironment{codeblock}[1][]{\lstset{style=wscode,#1}}{}
+
+% ---------------------------------------------------------------- 宏
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\file}[1]{\texttt{#1}}
+\newcommand{\opt}[1]{\texttt{#1}}
+\newcommand{\wpath}[1]{\path{#1}}
+\newcommand{\term}[1]{\textbf{\color{wsTealDeep}#1}}
+\newcommand{\warn}[1]{\textbf{\color{wsWarn}#1}}
+\newcommand{\yes}{\textcolor{wsTeal}{\textbf{是}}}
+\newcommand{\no}{\textcolor{wsGray}{\textbf{否}}}
+
+% pandoc 生成的列表与图片辅助宏
+\providecommand{\tightlist}{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+\providecommand{\pandocbounded}[1]{#1}
+
+\newcommand{\coverrow}[2]{%
+  \noindent\makebox[1.55cm][l]{\sffamily\bfseries\color{wsGray}#1}%
+  \parbox[t]{9.5cm}{\raggedright #2}\par\vspace{9pt}}
+
+% 提示框
+\newcommand{\notebox}[1]{%
+  \begin{center}
+  \begin{tikzpicture}
+  \node[draw=wsRule,fill=wsLight,line width=0.5pt,inner sep=8pt,
+        text width=0.92\linewidth,align=left,rounded corners=2pt]
+       {\small #1};
+  \end{tikzpicture}
+  \end{center}}
+
+\renewcommand{\tabularxcolumn}[1]{>{\raggedright\arraybackslash}p{#1}}

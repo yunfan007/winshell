@@ -1,0 +1,63 @@
+\chapter{性能与体积}
+
+\section{测量方法}
+
+同机、同一块盘、文件已在系统缓存中；用 PowerShell 的 \code{Stopwatch} 包住一次进程调用，取 12 次的中位数与最小值。这个测法把进程创建开销也算进去了，因此对三方都公平（\code{cmd}、\code{bash} 用同样的方式测）。
+
+\begin{table}[H]
+\centering\small
+\caption{启动延迟（毫秒）}
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+\textbf{程序} & \textbf{中位数} & \textbf{最小值} & \textbf{说明} \\
+\midrule
+\code{winshell -c true} & 40.7 & 38.0 & 约 0.86 MiB，静态初始化少，无脚本预读 \\
+\code{cmd /c exit} & 65.7 & 59.0 & 系统自带，但启动时要加载更多组件 \\
+\code{bash -c true}（Git bash） & 136.3 & 114.7 & 需要加载 MSYS2 运行时并做 POSIX 路径初始化 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+WinShell 比 \code{cmd} 还快一点，主要因为它不做自动补全、不读注册表里的 AutoRun、也不加载任何脚本；代价是交互功能比成熟的 shell 少。
+
+\section{吞吐}
+
+19.84 MB 的文本文件（26 万行、每行 79 字节），输出重定向到 \code{NUL}：
+
+\begin{table}[H]
+\centering\small
+\caption{大文件吞吐}
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+\textbf{命令} & \textbf{中位数} & \textbf{折算} & \textbf{备注} \\
+\midrule
+\code{cat file > NUL} & 116.9 ms & 约 170 MB/s & 64 KiB 缓冲，边读边写 \\
+\code{wc -l < file} & 111.3 ms & 约 178 MB/s & 单遍扫描，只数换行 \\
+\code{grep -c x file} & 153.5 ms & 约 129 MB/s & 逐行匹配，正则引擎回溯实现 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+这三个数字说明瓶颈在 I/O 与逐行处理，不在抽象层：\code{cat} 与 \code{wc} 的差距只有 5 毫秒，说明缓冲与句柄管理没有额外开销；\code{grep} 慢 40 毫秒是正则匹配的成本，属于预期。
+
+\section{体积}
+
+\begin{table}[H]
+\centering\small
+\caption{产物体积}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{文件} & \textbf{字节} & \textbf{构成} \\
+\midrule
+\file{winshell.exe} & 700,928 & 32 个源文件、103 个 applet、141 条手册文本、图标与版本资源 \\
+\file{winshelld.exe} & 161,792 & 守护进程与协议编解码 \\
+\file{winshell-installer.exe} & 4,852,224 & Rust + egui，含字体、GL 后端与内嵌的两个载荷 \\
+\file{winshell.ico} & 122,628 & 16/32/48/64 的 BMP 条目加 256 的 PNG 条目 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+主程序 约 0.86 MiB 里有相当一部分是中文手册（1,134 行源码，编译后是几十 KB 的字符串常量）。这是刻意的：帮助文档与实现一起发布，用户断网也能查。
+
+% ================================================================ 第 12 章
+

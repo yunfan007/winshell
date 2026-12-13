@@ -1,0 +1,29 @@
+% !TEX program = xelatex
+% WinShell 技术说明书 —— 主文件只负责装配，正文在 chapters/ 下按章分文件
+\input{preamble}
+
+\begin{document}
+
+\input{frontmatter}
+
+\input{chapters/01-overview}
+\input{chapters/02-stack}
+\input{chapters/03-architecture}
+\input{chapters/04-build}
+\input{chapters/05-usage}
+\input{chapters/06-commands}
+\input{chapters/07-memory}
+\input{chapters/08-elevation}
+\input{chapters/09-testing}
+\input{chapters/10-porting}
+\input{chapters/11-performance}
+\input{chapters/12-tradeoffs}
+\input{chapters/13-layout}
+\input{chapters/14-roadmap}
+
+\appendix
+\input{chapters/A-cheatsheet}
+\input{chapters/B-glossary}
+\input{chapters/C-files}
+
+\end{document}

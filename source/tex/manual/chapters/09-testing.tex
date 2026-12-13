@@ -1,0 +1,56 @@
+\chapter{验证方法}
+
+\section{为什么发行包里没有测试目录}
+
+功能用例、bash 差分脚本、GNU 命令差分脚本和内存压力脚本都是开发期工具。它们会引用内部命令表、临时目录和本机路径，放进安装包既没有用处，也会把内部实现暴露给最终用户。因此发行包只保留三样东西：程序、手册源码、最新构建产物；开发期的 \file{build/} 临时脚本在打包前清理。
+
+这不等于“没有验证”。本章说明开发期怎么做验证、发布前最后一轮检查了什么，以及哪些结论仍然只是“未发现反例”。
+
+\section{四类检查}
+
+\begin{table}[H]
+\centering\small
+\caption{开发期检查的分工}
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+\textbf{检查} & \textbf{方法} & \textbf{能回答的问题} \\
+\midrule
+语法差分 & 同一段脚本分别交给 WinShell 与 Git for Windows 的 bash 5.x，规范化路径、时间、随机顺序后逐字节比较 & 引号、展开、循环、\code{case}、heredoc 的语义是否一致 \\
+命令差分 & 同一组选项分别跑 WinShell applet 与 GNU coreutils，比较 stdout、stderr、退出码 & 单个命令的选项组合是否一致 \\
+内存回归 & 同一份 \code{winshell.exe} 在 \code{WS\_MEMCHECK=1/2/3} 下跑压力脚本，检查 \code{live=0}、\code{bad=0}、句柄数稳定 & 跑过的路径有没有泄漏、双释放、越界 \\
+单元自检 & \code{winshelld --selftest} 与 ARC 自检程序 & 协议帧、令牌比较、会话、引用计数这些底层不变量是否成立 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+差分测试的 oracle 是 Git for Windows 自带的 bash 与 GNU 工具（\code{--noprofile --norc} 启动，避免用户配置干扰）。比较前会做归一化：把 \code{/c/...} 与 \wpath{C:\...} 统一成占位符，替换 \code{date} 与 \code{ls -l} 的时间列，随机输出只比较行集合，显式设置 \code{LC\_ALL=C}。这些脚本属于开发夹具，不随发行包分发。
+
+\section{内存检查的三档}
+
+\code{WS\_MEMCHECK} 不需要重新编译：
+
+\begin{itemize}
+  \item \code{1}：退出时报告存活块、字节数、坏释放，并列出泄漏点的源码行；
+  \item \code{2}：在 1 的基础上把释放的块放进隔离区并用 \code{0xdd} 覆盖，能抓到释放后读取和二次释放；
+  \item \code{3}：每块独占页并带守卫页，释放后整段设为 \code{PAGE\_NOACCESS}，任何越界或 UAF 都会立刻触发访问违例。
+\end{itemize}
+
+档位 3 很吃地址空间，只适合抓悬垂访问，不适合压测大链。发布前最后一轮用了 stress、通配、并行管道、UTF-8 和一组常用 applet 的冒烟脚本；结果是 \code{heap: 0 live}、\code{arc: 0 live, 0 bad, 0 cyclic}，多次运行时句柄数不增长。这个结果只覆盖实际跑过的路径，不能写成“所有输入都无泄漏”。
+
+\section{底层自检}
+
+\code{winshelld --selftest} 检查五件事：命令引号、协议帧、会话令牌、常量时间比较、白名单判定。发布前 5/5 通过。
+
+ARC 自检覆盖 retain/release 配对、弱引用提升、对象死亡后的弱引用、重复释放识别、长链释放、两节点环回收、环垃圾持有活对象时不误杀，以及多轮造环后的残留。自检程序同样不随发行包分发。
+
+\section{Lean 4 证明}
+
+通配匹配器 \file{src/core/pat.c} 另有一份 Lean 4 模型，位于 \file{source/proof/}。模型把 \code{*}、\code{?} 和字面量抽象成归纳谓词，并证明 C 侧按控制流写成的匹配函数与声明式语义等价；定理不包含 \code{sorry}。模型边界：不建模 \code{[...]} 字符类和反斜杠转义，按 Unicode 码点而不是字节。
+
+证明能说明“匹配算法的骨架没有漏分支”，不能替代对 C 代码的编译、内存检查和真实命令差分；三者是互补关系。
+
+\section{没有自动化覆盖的部分}
+
+图形安装程序的布局与按钮路径只能人工点；\code{--check} 只验安装结果与图标资源，不验每一个像素。真实控制台里的方向键、\code{Ctrl+C} 与窗口缩放折行只能在真终端手测，管道输入和键盘输入走两条代码路径。多用户与域环境（SID 映射、域账户、漫游配置）没有实测条件，文中一律标成“未验证”，不标“已支持”。
+
+% ================================================================ 第 10 章

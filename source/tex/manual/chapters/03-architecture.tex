@@ -1,0 +1,142 @@
+\chapter{总体架构}
+
+\section{分层视图}
+
+程序按“越往下越接近操作系统”分五层，上层只通过函数接口调用下层，不直接操作 Win32 句柄（唯一例外是平台层本身）。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\small\sffamily,>=Stealth,
+  box/.style={draw=wsRule,fill=wsLight,rounded corners=2pt,align=left,
+              inner sep=6pt,text width=8.9cm,line width=0.5pt},
+  side/.style={draw=wsTeal!45,fill=white,rounded corners=2pt,align=left,
+              inner sep=5pt,text width=3.15cm,line width=0.5pt,
+              font=\scriptsize\sffamily},
+  flow/.style={->,line width=0.6pt,draw=wsTealDeep},
+  glabel/.style={font=\scriptsize\sffamily\color{wsGray}}]
+
+\node[box] (ui) {\textbf{用户接口层}\quad{\color{wsGray}main.c}\\[0pt]
+  {\scriptsize 交互循环、\code{-c}、脚本、\code{-x} 轨迹、作业回收}};
+
+\node[box,below=3.5mm of ui] (syn) {\textbf{语法层}\quad{\color{wsGray}lex · parse · expand · pat · arith}\\[0pt]
+  {\scriptsize 引号与转义、参数展开、通配、算术、here document}};
+
+\node[box,below=3.5mm of syn] (exe) {\textbf{执行层}\quad{\color{wsGray}exec · builtins · registry · funcs}\\[0pt]
+  {\scriptsize 重定向、管道（每段一份副本）、内建与 applet 分派、作业}};
+
+\node[box,below=3.5mm of exe] (run) {\textbf{运行时层}\quad{\color{wsGray}util · arc · handle · vars · ident · man}\\[0pt]
+  {\scriptsize 分配器与检测、引用计数、受管句柄、身份映射、手册}};
+
+\node[box,below=3.5mm of run,fill=wsTeal!8] (os) {\textbf{平台边界}\quad{\color{wsGray}Win32 API（UNICODE）}\\[0pt]
+  {\scriptsize 控制台/管道/文件、进程、令牌与 SID、CNG、注册表}};
+
+\node[side,right=11mm of exe] (d) {\textbf{\file{winshelld.exe}}\\ SYSTEM 常驻服务\\ 认证、令牌、起进程、审计};
+\node[side,right=11mm of os] (i) {\textbf{\file{winshell-installer.exe}}\\ Rust + egui 向导\\ 复制、PATH、计划任务};
+
+\draw[flow] (ui) -- (syn);
+\draw[flow] (syn) -- (exe);
+\draw[flow] (exe) -- (run);
+\draw[flow] (run) -- (os);
+\draw[flow,dashed] (exe.east) -- node[above,glabel]{命名管道} (d.west);
+\draw[flow,dashed] (i.west) -- node[above,glabel]{安装} (os.east);
+\end{tikzpicture}
+\caption{WinShell 的分层结构与两个旁挂组件（虚线表示进程间或安装期交互）}
+\end{figure}
+
+这种分层不是为了好看，而是为了让“命令实现”与“平台细节”解耦：applet 里不会出现 \code{CreateFileW}，只有 \code{ws_open}；因此管道、重定向、编码这些容易出错的地方只在平台层写一次。
+
+\section{模块职责}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{3.9cm} >{\raggedright\arraybackslash}p{2.4cm} >{\raggedright\arraybackslash}p{7.9cm}@{}}
+\caption{核心模块清单}\\
+\toprule
+\textbf{文件} & \textbf{规模} & \textbf{职责} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{文件} & \textbf{规模} & \textbf{职责} \\
+\midrule
+\endhead
+\file{src/main.c} & 入口 & 宽字符入口转 UTF-8 参数、交互循环、\code{-c}/\code{-i}/\code{-x} 分派、\code{PS1} 渲染、退出回收 \\
+\file{core/util.c} & 平台基座 & 分配器与记账、\file{strbuf}/\file{strvec}、UTF-8 与 UTF-16 互转、路径映射、缓冲 IO、目录遍历、\code{fnmatch}/\code{glob}、时间 \\
+\file{core/arc.c} & 内存运行时 & 引用计数、弱引用、墓碑表、试验删除环回收、统计输出 \\
+\file{core/handle.c} & 资源管理 & 受管 Win32 句柄：打开即拥有，释放即关闭，避免句柄泄漏 \\
+\file{core/vars.c} & 状态 & 变量表、导出属性、只读变量 \\
+\file{core/lex.c} & 词法 & 引号、转义、\code{\$} 展开占位、重定向记号、运算符切分 \\
+\file{core/parse.c} & 语法 & 管道、\code{\&\&}/\code{||}、列表、子 shell、分组、后台、复合命令 \\
+\file{core/expand.c} & 展开 & 参数展开全部运算符、命令替换、字段拆分、通配、\code{\textasciitilde} \\
+\file{core/pat.c} & 匹配 & shell 模式匹配：\code{*}、\code{?}、\code{[...]}、区间、反选、转义 \\
+\file{core/arith.c} & 求值 & 完整优先级的算术表达式、复合赋值、自增自减、\code{**}、\code{base\#digits}、三元 \\
+\file{core/funcs.c} & 函数 & 函数定义表、\code{local} 快照帧、\code{return} 与帧恢复 \\
+\file{core/exec.c} & 执行 & 内建与 applet 分派、外部进程、重定向落地、管道搭建、作业与回收 \\
+\file{core/builtins.c} & 内建 & 38 个内建的注册表与实现（\code{sudo} 与 \code{su} 另见 \file{sudo.c}） \\
+\file{core/registry.c} & 命令表 & 103 个 applet 的名称、入口、分类、摘要 \\
+\file{core/helpers.c} & 小工具 & 行切分、按行读取、数值解析等共用片段 \\
+\file{core/regex.c} & 正则 & POSIX ERE 回溯引擎：分组、反向引用、字符类、区间量词 \\
+\file{core/ident.c} & 身份 & SID 到 uid/gid 的单项映射、\code{umask} 落地 \\
+\file{core/man.c} & 文档 & 141 条中文手册页；\code{help} 与 \code{man} 共用同一张表 \\
+\file{core/sudo.c} & 提权客户端 & 读密码并擦除、令牌缓存、构造请求 \\
+\file{core/elevate.c} & 管道客户端 & 连接守护进程、校验服务端身份、请求应答 \\
+\file{wire/wire.c} & 协议 & 帧编解码，客户端与守护进程共用一份实现 \\
+\file{daemon/winshelld.c} & 守护进程 & 管道服务、认证、会话、起子进程、审计、失败锁定 \\
+\file{applets/*.c} & 命令 & 10 个文件按领域分组：文件系统、文本、二进制、摘要、进程、杂项 \\
+\bottomrule
+\end{longtable}
+
+\section{一条命令的生命周期}
+
+以 \code{ls -l /tmp | wc -l} 为例，从回车到打印数字之间发生的事：
+
+\begin{enumerate}
+  \item \term{读取}。交互模式下用 \code{ReadConsoleW} 读一行宽字符（管道或重定向时改走 \code{ReadFile}），转成 UTF-8，交给词法器。
+  \item \term{词法}。\file{lex.c} 把字节流切成词与运算符，处理引号配对与转义，把 \code{\$} 展开留成占位标记，避免“先展开后分词”的错误（例如变量值里的空格不应再被当成分隔符）。
+  \item \term{语法}。\file{parse.c} 按优先级构造 \code{list → pipeline → command} 树；每个命令节点记住自己的重定向、参数、是否在子 shell 里。
+  \item \term{展开}。\file{expand.c} 对每个命令执行参数展开（\code{\${x:-默认}} 等）、命令替换、算术求值、字段拆分、通配；通配无匹配时保留字面量，与 bash 默认一致。
+  \item \term{执行}。\file{exec.c} 依序做：建管道 → 对每段 fork 出“shell 副本”（同一进程内的深拷贝状态，不是 OS 进程）→ 在副本里落地重定向 → 分派。
+  \item \term{分派}。查函数表、内建表、applet 表，命中就在当前进程里调用入口函数；都不命中则拼 \code{PATH} 搜索外部程序，用 \code{CreateProcessW} 起进程并等待。
+  \item \term{回收}。每段结束后关闭自己那一端的管道句柄；父进程读走输出、等待退出码；\code{\$?} 取最后一环的状态；若整条命令在后台，则作业挂到 \code{jobs} 链上。
+\end{enumerate}
+
+退出码语义与 bash 一致：成功 0；命令不存在 127；找到但无权执行 126；被信号终止的外部进程按 Windows 退出码直接透传（Windows 没有“128+信号号”这套约定）。
+
+\section{关键数据结构}
+
+\begin{table}[H]
+\centering\small
+\caption{核心结构与所有权}
+\begin{tabularx}{\linewidth}{@{}l X l@{}}
+\toprule
+\textbf{结构} & \textbf{内容} & \textbf{所有权} \\
+\midrule
+\code{strbuf} / \code{strvec} & 可增长字节串与指针数组，全部走记账分配器 & 值语义，显式释放 \\
+\code{word} & 一个词：原文、引号状态、展开后的多个字段 & 挂在命令树上 \\
+\code{cmd} & 命令节点：argv、重定向链、子 shell 标志 & AST 拥有 \\
+\code{pipeline} & 以 \code{|} 连接的命令数组 & AST 拥有 \\
+\code{list} & 以 \code{;}、\code{\&\&}、\code{||}、\code{\&} 连接的管道 & AST 拥有 \\
+\code{shell} & 一个 shell 实例：变量表、函数表、作业链、选项、\code{\$?} & 引用计数（ARC 根） \\
+\code{job} & 后台作业：进程句柄、PID、状态、指回 shell 的弱引用 & 父 shell 强持有 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{管道为什么会“复制”状态}
+
+bash 里 \code{printf hi | read v} 之后 \code{\$v} 是空的，因为管道的每一段都在子 shell 里跑，\code{read} 改的是子 shell 的变量。WinShell 没有 fork，但保留了同样的可见行为：执行管道前把当前 \code{shell} 深拷贝一份给每一段，段内所有赋值只影响副本，段结束即丢弃。代价是每次管道多一次状态复制，收益是脚本行为与 bash 一致——这比“省一次拷贝、让 \code{read} 能回填”重要得多。
+
+\section{进程与作业模型}
+
+外部命令用 \code{CreateProcessW} 启动，命令行按 Windows 规则重新加引号（\file{exec.c} 里单独一段处理，避免参数里的空格被拆坏）。后台作业（\code{cmd \&}）把进程句柄与 PID 记进 \code{job}，\code{jobs} 列状态，\code{wait} 等待并回收，\code{fg}/\code{bg} 因为 Windows 没有进程组与终端控制而不做真正的挂起/恢复——\code{fg} 只做“等待并接管输出”，这一点在手册里明确写出，不假装支持。
+
+所有进程与管道句柄都通过 \file{handle.c} 的受管句柄持有：谁打开谁释放，异常路径上由 ARC 的析构钩子统一关闭，因此不存在“错误分支忘了 \code{CloseHandle}”这一类泄漏。
+
+\section{代码纪律}
+
+为了让人能读、也让静态分析有意义，全项目遵守三条硬约束：
+
+\begin{itemize}
+  \item 单函数不超过 60 行，圈复杂度控制在 15 以内；超了就拆成命名准确的小函数（例如 \code{read\_raw\_line}、\code{heredoc\_escape}、\code{read\_trim\_blank}）。
+  \item 所有分配必须走 \code{xmalloc}/\code{xcalloc}/\code{xrealloc}/\code{xstrdup}，宏自动带上 \code{\_\_FILE\_\_} 与 \code{\_\_LINE\_\_}，否则检测器看不见。
+  \item 命名用完整单词（\code{expand\_assign}），不用 \code{tmp2}、\code{do\_it} 这类缩写；前缀统一：\code{ws\_} 平台、\code{sh\_} 语法、\code{arc\_} 运行时。
+\end{itemize}
+
+% ================================================================ 第 4 章

@@ -1,0 +1,65 @@
+\chapter{Windows 移植陷阱}
+
+把 Linux 的命令行语义搬到 Win32 上，坑集中在六处。这一章按“现象—根因—做法—残余”逐条说明，因为它们决定了这个 shell 到底像不像 Linux。
+
+\section{文本与二进制模式（CRLF）}
+
+\term{现象}：用文本模式打开文件时，写入的 \code{\textbackslash n} 被 CRT 自动翻成 \code{\textbackslash r\textbackslash n}；\code{wc -l} 数出来的行数偏多，\code{grep} 匹配到的行尾永远带一个看不见的 \code{\textbackslash r}。
+
+\term{根因}：MSVC 的 \code{fopen} 默认文本模式，\code{stdin/stdout} 也是。Linux 上换行就是一个字节，不存在这层翻译。
+
+\term{做法}：所有文件与标准流一律二进制模式。内部统一用 \code{CreateFileW} 加 \code{ReadFile}/\code{WriteFile}，绕开 CRT 的翻译层；必须用 CRT 流的地方显式 \code{\_setmode(\_fileno(f), \_O\_BINARY)}。\code{dos2unix}/\code{unix2dos} 反过来把 \code{\textbackslash r\textbackslash n} 与 \code{\textbackslash n} 当数据处理，因此它们的行为与 Linux 版本一致。
+
+\term{残余}：外部 Windows 程序（例如 \code{notepad}）写出的仍是 CRLF；用 \code{cat} 看到 \code{\textasciicircum M} 是文件本身如此，不是 shell 的问题。
+
+\section{控制台与管道是两套 API}
+
+\term{现象}：用 \code{ReadFile} 读控制台，读到的是键盘事件记录，不是字符。
+
+\term{根因}：Windows 把“字符设备”与“文件/管道”分成两套读写接口，Linux 的“一切皆文件”在这里不成立。
+
+\term{做法}：先用 \code{GetFileType} 判断句柄类型：\code{FILE\_TYPE\_CHAR} 走 \code{ReadConsoleW}/\code{WriteConsoleW}，\code{FILE\_TYPE\_PIPE} 与 \code{FILE\_TYPE\_DISK} 走 \code{ReadFile}/\code{WriteFile}。同时开启 \code{ENABLE\_VIRTUAL\_TERMINAL\_PROCESSING}，否则颜色与光标控制全部失效。
+
+\term{残余}：控制台下 \code{cat} 一个二进制文件可能因为编码转换出现替换字符；管道下则逐字节原样，这与 Linux 的行为差异无法完全消除。
+
+\section{编码：UTF-8、UTF-16 与 ANSI}
+
+\term{现象}：中文路径传给 \code{main} 变成问号；中文输出到终端是乱码。
+
+\term{根因}：Win32 的 \code{W} 系列 API 使用 UTF-16，\code{A} 系列使用本地代码页（简体中文是 GBK）；CRT 的 \code{main} 拿到的是 ANSI 参数。
+
+\term{做法}：入口用 \code{wmain} 拿 UTF-16 参数，立刻转成 UTF-8；内部一律 UTF-8（\code{strbuf} 就是字节串，切片不破坏字符）；调用 Win32 时用 \code{MultiByteToWideChar(CP\_UTF\_8, ...)} 转回 UTF-16；输出到控制台时按目标代码页转一次，并开启 VT 序列。源码用 \code{/utf-8} 编译，避免中文字面量被按 GBK 解析。
+
+\term{残余}：如果用户把控制台代码页设成 936 且字体缺字，个别生僻字仍会显示成方块——这是终端的能力边界。
+
+\section{管道断裂（没有 SIGPIPE）}
+
+\term{现象}：\code{cat huge.txt | head -n 1} 里 \code{head} 退出后，\code{cat} 继续写，触发 \code{ERROR\_BROKEN\_PIPE}，有的程序会直接崩溃或弹异步异常。
+
+\term{根因}：POSIX 用 \code{SIGPIPE} 安静地杀掉写入方；Windows 只返回错误码。
+
+\term{做法}：所有写路径把 \code{ERROR\_BROKEN\_PIPE}、\code{ERROR\_NO\_DATA} 当作“对端已关闭”，静默停止并正常退出（退出码按 Unix 惯例置 141 或 0，视命令而定）；\code{cat}、\code{yes}、\code{head}、\code{wc} 改为增量读写，边读边写、边写边检查，因此 \code{yes | cat | head -n 1} 会立刻收敛。\code{SetConsoleCtrlHandler} 接管 \code{Ctrl+C}，把中断转成当前命令的取消，而不是整组进程暴毙。
+
+\term{残余}：\code{sed}、\code{grep} 仍是“读完整流再处理”，\code{yes | sed 2q} 这类无限输入会被截断而不是立即退出。手册里写明了。
+
+\section{文件共享模式}
+
+\term{现象}：一个命令正在读文件时，另一个命令 \code{mv} 或 \code{rm} 它，报“拒绝访问”。
+
+\term{根因}：Windows 是强制锁，\code{CreateFile} 不指定共享权限就默认独占；Linux 是建议锁，读着也能删。
+
+\term{做法}：所有打开文件的地方统一拼 \code{FILE\_SHARE\_READ | FILE\_SHARE\_WRITE | FILE\_SHARE\_DELETE}，并且删除用 \code{FILE\_DISPOSITION\_DELETE\_ON\_CLOSE} 语义（先标记删除，最后一个句柄关闭时才真正消失），这与 Linux 的 unlink 语义最接近。定向打开目录用 \code{FILE\_FLAG\_BACKUP\_SEMANTICS}。
+
+\term{残余}：被其他进程以独占方式打开的文件仍然删不掉，这是对方的选择，不是本 shell 能绕过的。
+
+\section{符号链接与硬链接}
+
+\term{现象}：\code{ln -s} 在普通权限下失败，报 \code{ERROR\_PRIVILEGE\_NOT\_HELD}。
+
+\term{根因}：Windows 创建符号链接需要 \code{SeCreateSymbolicLinkPrivilege}，默认只有管理员有；开启“开发者模式”后普通用户可以创建。
+
+\term{做法}：先尝试 \code{SYMBOLIC\_LINK\_FLAG\_ALLOW\_UNPRIVILEGED\_CREATE}；失败时若是文件目标，降级为硬链接并在 stderr 告警（说明 \code{ls -l} 不会显示为链接）；目录目标直接报错，说明需要开发者模式或管理员。绝不静默成功。
+
+\term{残余}：跨盘符无法创建硬链接，跨盘降级同样失败——只能装驱动或提权。
+
+% ================================================================ 第 11 章

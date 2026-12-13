@@ -1,0 +1,104 @@
+\chapter{内存安全设计}
+
+shell 是长期驻留、频繁分配的程序：一行命令会生成 token 链、AST、展开后的 argv、管道与重定向对象、作业记录，其中大量结构互相引用、生命周期交错。这类程序最常见的事故不是“算错了”，而是悬垂指针与泄漏——平时看不出来，用户敲到某个组合时突然崩溃。本章讲这个项目怎么把这件事变成可测量的问题。
+
+\section{统一分配器与记账}
+
+所有堆分配都经过 \file{util.c} 的 \code{ws_malloc} 家族，宏 \code{xmalloc}/\code{xcalloc}/\code{xrealloc}/\code{xstrdup} 自动带上 \code{\_\_FILE\_\_} 与 \code{\_\_LINE\_\_}。每个块的布局是：
+
+\begin{shellcode}
++--------- 16 字节对齐 ---------+
+| magic | size | slot | file:line |  <- 块头（检测器可见）
++-------------------------------+
+|            payload            |
++-------------------------------+
+\end{shellcode}
+
+\code{magic} 用来识别“这不是我们分配的指针”与“这块已经被释放”；\code{slot} 是该块在登记表里的下标，因此释放是 O(1) 的 swap-remove，而不是每次线性查找——这一点在 2 万行输出的 \code{cat -n} 里很关键，否则释放会退化成平方级。
+
+检测关闭时（默认），登记逻辑整体不启用，分配路径只剩一次对齐计算，性能与裸 \code{malloc} 基本无差。
+
+\section{三档检测器}
+
+由环境变量 \code{WS\_MEMCHECK} 选择强度，命令都是同一份二进制，不需要重新编译：
+
+\begin{table}[H]
+\centering\small
+\caption{检测档位}
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+\textbf{档位} & \textbf{行为} & \textbf{能抓到什么} \\
+\midrule
+\code{0}（默认） & 不登记、不计数 & 无；用于发布 \\
+\code{1} & 退出时打印存活块数/字节数与坏释放计数，并逐条列出泄漏点的源码行 & 泄漏、重复释放 \\
+\code{2} & 在 1 的基础上，释放后用 \code{0xdd} 覆盖负载，并把块放进隔离区不还给堆 & 释放后读取（读到脏值）、二次释放 \\
+\code{3} & 每块独占页并带尾部守卫页；释放后整段置 \code{PAGE\_NOACCESS} & 任何 UAF 与越界，立即触发 \code{0xC0000005} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+档位 3 的代价是地址空间：每块至少两页，5 万节点的深链会吃掉 40 万个页，因此自检在这种模式下把链深降到 400。这是刻意的取舍——用它抓悬垂访问，而不是压测。
+
+发行包不附带测试脚本，避免把开发夹具和内部命令表带进用户目录。开发期在源码树的 \file{build/} 下用临时脚本调用 \code{WS\_MEMCHECK}：先用一个小程序故意泄漏、越界、双释放，确认三档检测器都能报出来，再用同一份 \code{winshell.exe} 跑压力脚本。发布前的最后一次结果是：句柄数稳定、\code{heap: 0 live}、\code{arc: 0 live, 0 bad, 0 cyclic}；这只证明“跑过的路径”干净，不冒充全量证明。
+
+\section{引用计数句柄（ARC）}
+
+从第九轮起，树形结构与运行时对象统一交给 \file{arc.c}：
+
+\begin{itemize}
+  \item \term{对象地址就是句柄}。受管结构把 \code{arc\_hdr} 放在第一个成员，\code{obj->field} 的写法一行都不用改，句柄与对象同址。这避免了“句柄是另一张表里的 id”带来的查表成本与失配风险。
+  \item \term{两条钩子划分所有权}。\code{dtor} 只释放非受管资源（字符串、Win32 句柄），\code{scan} 负责报告出边（兄弟链、子表达式、作业链）；子对象的释放由运行时统一做。职责不重叠，所以不会重复释放，也不会漏。
+  \item \term{显式栈遍历}。释放一棵 5 万节点的兄弟链时用自建栈而不是递归，不会撑爆 C 栈（默认 1 MB，递归几千层就没了）。
+  \item \term{可观测}。\code{WS\_ARC=1} 或任意检测档位下，退出时打印一行：\code{arc: N live, N new, N freed, N bad, N cyclic}。开发期以 \code{live=0, bad=0} 作为每次压力运行的验收条件；发行版默认不打印，避免正常使用时刷屏。
+\end{itemize}
+
+\section{反 UAF 的三道闸}
+
+1. \term{弱引用锁}。\code{arc\_weak\_lock(wref)} 在锁内检查目标是否仍存活：存活则返回一个新的强句柄，否则返回 \code{NULL}。调用方拿到 \code{NULL} 就走“对象已经没了”的分支，而不是继续用一个可能已经失效的指针。后台线程启动时正是这么做的：先把 \code{job->owner}（弱引用）升级成强句柄，失败就直接放弃这个作业。
+
+2. \term{墓碑表}。被释放的地址记进墓碑，重复的 \code{retain}/\code{release} 按地址识别并计入 \code{bad}，全程不读那块内存。因此“双重释放”不会破坏堆，只会被计数；ARC 自检会故意做几次坏操作，确认这些路径确实能被识别。
+
+3. \term{毒化与守卫页}。即使逻辑上有漏网的悬垂访问，检测档位 2 让它读到 \code{0xdd}，档位 3 让它当场触发访问违例，而不是安静地改坏别人的数据。
+
+\section{环与弱引用}
+
+引用计数天生怕环：A 强引用 B、B 强引用 A，两者的计数永远不归零。这个项目的做法是把“父子”方向写进类型里，让环在结构上不成立，再用回收器兜底：
+
+\begin{table}[H]
+\centering\small
+\caption{所有权方向}
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+\textbf{父} & \textbf{子} & \textbf{边} & \textbf{理由} \\
+\midrule
+\code{shell} & \code{job} & 强 & shell 活着时作业必须活着 \\
+\code{job} & \code{shell} & 弱 & 作业不能拖住 shell；升级失败即放弃 \\
+\code{pipeline} & \code{cmd} & 强 & 结构包含关系 \\
+\code{cmd} & 兄弟 \code{cmd} & 强 & 链式持有，由 \code{scan} 报告 \\
+\code{shell} & \code{funcs}/\code{vars} & 值语义 & 不是指针图，走普通释放 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+直观地说：\textbf{向下是强边，向上是弱边}。一个对象只强引用它“拥有”的东西，不引用“拥有它的东西”。这样每一棵 AST 与每一个作业链都是 DAG，环只可能出现在跨结构的指针上，而这类指针一律用 \code{wref}。
+
+对确实可能成环的图，\code{arc\_collect()} 用试验删除法（trial deletion）回收：
+
+\begin{enumerate}
+  \item 遍历全部存活对象，统计每个对象“来自其他存活对象的引用数” \code{gc\_refs}；
+  \item 把 \code{strong > gc\_refs} 的对象视为外部根（有来自图外的引用），从根出发标记可达集；
+  \item 标记结束后仍未被标记的，就是只被环内部引用的垃圾；
+  \item 先把这些垃圾指向活对象的边按正常计数递减（否则会误杀被环引用的活对象），再统一销毁。
+\end{enumerate}
+
+它只在静止点调用（启动前、退出时），因为遍历要求没有其他线程在改图。自检里有两个专门用例：两节点环被回收且弱引用被置空；环垃圾持有一个活对象时，活对象不能被误杀。200 轮造环回收后零残留。
+
+\section{自检与静态检查}
+
+ARC 自检覆盖这些性质：retain/release 配对、弱引用在对象存活期内有效、对象死亡后 \code{arc\_weak\_lock} 返回 \code{NULL}、重复释放被识别且不破坏堆、长兄弟链不爆 C 栈、两节点环被回收、环垃圾持有活对象时不误杀、多轮造环回收零残留。这些检查在开发期运行，不再随发行包分发；发布前最后一轮的三档内存回归为 \code{live=0, bad=0}。
+
+守护进程另有 \code{winshelld --selftest}，覆盖引号、帧格式、会话令牌、常量时间比较与白名单五项，发布前 5/5 通过。
+
+静态检查使用 MSVC 的 \code{/analyze}（\code{/std:c11 /W4 /permissive-}）。源码审计只保留系统头文件自带的 SAL 注解告警；这类告警来自 SDK，不在项目代码里改。
+
+% ================================================================ 第 8 章

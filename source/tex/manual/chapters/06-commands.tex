@@ -1,0 +1,88 @@
+\chapter{命令覆盖}
+
+\section{覆盖策略}
+
+103 个 applet 按 Linux 使用频率挑选，分三类处理：
+
+\begin{enumerate}
+  \item \term{完整实现}：语义在 Windows 上可完整表达，逐选项对齐 GNU（\code{ls}、\code{cat}、\code{sort}、\code{find}、\code{sed}、\code{sha256sum} 等）。
+  \item \term{字段映射}：命令存在，但某些字段在 Windows 上没有对应概念，于是接上“最接近的真实值”并在手册里标注（\code{ps} 的 \code{TIME}、\code{stat} 的 \code{Device}/\code{Inode}、\code{id} 的 uid/gid）。绝不用 0 或随机数充数。
+  \item \term{删除}：整条命令的语义基质在 Windows 不存在，删除并返回 127，而不是输出假数据。当前只有 \code{trap} 属于这一类。
+\end{enumerate}
+
+\section{applet 总览}
+
+\begin{table}[htbp]
+\centering\small
+\caption{103 个 applet 的分类}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{类别} & \textbf{数量} & \textbf{命令} \\
+\midrule
+文件系统 & 25 & \code{ls cat cp mv rm mkdir rmdir touch ln link unlink chmod chown chgrp stat file readlink realpath basename dirname du df tree mktemp truncate} \\
+文本处理 & 20 & \code{head tail wc grep sed sort uniq cut tr tac rev nl fold split strings expand unexpand dos2unix unix2dos iconv} \\
+二进制与校验 & 11 & \code{od xxd hexdump base64 cksum sum cmp diff tee dd shred} \\
+摘要 & 4 & \code{md5sum sha1sum sha256sum sha512sum} \\
+进程与系统信息 & 24 & \code{ps kill pkill killall pgrep pidof tty sleep yes seq date cal uptime clear nproc arch uname hostname whoami free id groups nice renice} \\
+文本整形与胶水 & 6 & \code{xargs paste comm join fmt column} \\
+计算与数值 & 3 & \code{bc factor numfmt} \\
+查找与工具 & 9 & \code{find expr timeout shuf env printenv which whereis sh man} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+每个 applet 都是同一个 exe 里的函数，通过 \file{registry.c} 的表分派：表里登记名称、入口、分类与一句中文摘要，\code{help} 直接读这张表，因此不会出现“帮助里有、实际没有”的情况。
+
+\section{38 个内建}
+
+内建命令在 shell 进程内执行，能改变 shell 自身状态（当前目录、变量、作业），因此不能作为 applet。
+
+\begin{table}[htbp]
+\centering\small
+\caption{内建命令}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{4.4cm} X@{}}
+\toprule
+\textbf{内建} & \textbf{说明} \\
+\midrule
+\code{cd pwd} & 切换/打印工作目录；\code{cd -} 回上一个目录，\code{cd} 无参数回家目录 \\
+\code{echo printf} & 输出；\code{printf} 支持 \code{\%s \%d \%x \%o \%c \%b} 与宽度精度 \\
+\code{export unset set shift} & 变量与参数管理；\code{set} 无参数列出全部变量 \\
+\code{alias unalias} & 别名；仅交互模式展开 \\
+\code{type history} & 判断命令来源（函数/内建/applet/外部）、显示命令历史 \\
+\code{source .} & 在当前 shell 里执行脚本（不新建副本） \\
+\code{test [} & 文件、字符串、数值比较；\code{[} 要求以 \code{]} 结尾 \\
+\code{read} & 从标准输入读一行，按 \code{IFS} 切分到变量，支持 \code{-r} \\
+\code{eval exec} & 二次求值；\code{exec} 用命令替换当前 shell，无命令时把重定向永久装进当前 shell \\
+\code{exit logout} & 退出；\code{logout} 仅登录 shell 语义 \\
+\code{jobs fg bg wait} & 后台作业查看、等待与接管 \\
+\code{command help} & 绕过函数直接找命令；\code{help} 中文摘要 \\
+\code{true false :} & 恒定成功/失败/空操作 \\
+\code{umask sudo su} & 权限掩码；提权执行与 root 会话 \\
+\code{local return break continue} & 函数帧、返回值、循环控制（可带层数） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{几个需要解释的实现}
+
+\subsubsection{摘要算法}
+
+四个 \code{*sum} 共用一条流式实现：按 64 KiB 分块 \code{BCryptHashData}，最后 \code{BCryptFinishHash}。与 coreutils 的逐字节一致性由开发期差分用例保证（同一文件两边输出相同十六进制串），这些脚本不随发行包分发。\code{-c} 校验模式、\code{--tag} BSD 风格、多文件与 \code{-} 标准输入都支持。
+
+\subsubsection{身份映射}
+
+Windows 的访问令牌里没有 uid/gid，只有 SID。\file{ident.c} 取 SID 的末级 RID 作为 uid（本机 \code{S-1-5-21-...-1001} → \code{1001}），主组取令牌默认组的 RID（\code{None} → \code{513}），\code{groups} 列出令牌里全部组的 RID 与名称。这是真实值，但不是 POSIX 语义：不能用它做跨机器的权限判断，也不支持 \code{id <user>}。手册页里写明了这一点。
+
+\subsubsection{umask 与模式位}
+
+新建权限按 POSIX 口径推算：文件是 \code{0666 \& \textasciitilde umask}，目录是 \code{0777 \& \textasciitilde umask}，所以 \code{umask 022} 下的新文件是 \code{644}、新目录是 \code{755}，\code{umask 077} 下是 \code{600}。Windows 真正能拦写入的只有文件的只读属性，因此掩码含 \code{0200} 时还会给文件加上它（\code{umask 222} → \code{444}）；目录不加，加了会让里面的文件无法增删。
+
+\textbf{模式位的持久化}是这一版新做的：\code{chmod 640 f} 之后要能 \code{stat -c \%a f} 读到 \code{640}、\code{ls -l} 显示 \code{-rw-r-----}，靠的是把四位八进制模式写进 NTFS 的备用数据流 \code{f:winshell.mode}。数据流随文件一起重命名和删除，不额外产生可见文件；\code{ls}、\code{stat}、\code{chmod} 三方共用同一个读取函数，谁也不会自说自话。FAT32 与部分网络盘不支持数据流，那里安静退化为只读位映射——不报错，也不假装有权限位。
+
+实现里有个值得记下来的坑：流名是“路径 + \code{:winshell.mode}”，若直接用相对路径，单字母目录 \code{a} 会拼成 \code{a:winshell.mode}，被 Windows 当成 A 盘的盘符相对路径，写入静默失败而读回失败——表现是“有时能读到、有时不能”。修法是先 \code{GetFullPathNameW} 转绝对路径再拼流名。回归用例 \code{CHMOD-022} 专门盯这一条。
+
+\subsubsection{ps 与 free}
+
+\code{ps} 通过 \code{CreateToolhelp32Snapshot} 枚举进程，\code{TIME} 用 \code{GetProcessTimes} 的内核加用户态累计值，\code{RSS} 用 \code{GetProcessMemoryInfo} 的工作集；\code{TTY} 一律 \code{?}。\code{free} 用 \code{GlobalMemoryStatusEx} 的物理内存与提交量，列名与 Linux 对齐但语义是 Windows 的（例如 \code{buff/cache} 列恒为 0，因为没有对应概念，手册里注明）。
+
+% ================================================================ 第 7 章

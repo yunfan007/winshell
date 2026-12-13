@@ -1,0 +1,117 @@
+\chapter{技术栈}
+
+\section{一览}
+
+\begin{table}[htbp]
+\centering\small
+\caption{技术栈与选型理由}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{层次} & \textbf{技术与版本} & \textbf{用途与理由} \\
+\midrule
+实现语言 & C11（MSVC 19.44.35229） & 直接映射 Win32 句柄与错误码；无 GC、无隐藏分配，便于逐字节控制内存；产物小、启动快 \\
+系统接口 & Win32 API（UNICODE 构建） & 控制台、管道、文件、进程、令牌、CNG、计划任务的原生入口 \\
+字符串模型 & 内部 UTF-8 / 边界 UTF-16 & 内部处理简单（字节流、可直接切片），只在调用 \code{*W} 函数时转宽字符 \\
+正则 & 自研 POSIX ERE 引擎 & 不引入 PCRE；支持分组、反向引用、字符类、区间量词，供 \code{grep}/\code{sed}/\code{expr} 共用 \\
+摘要算法 & Windows CNG（\file{bcrypt.lib}） & MD5/SHA-1/SHA-256/SHA-512 走系统实现，与 coreutils 逐字节一致，无需自带算法代码 \\
+内存管理 & 自建分配器 + ARC 运行时 & 记账、毒化、守卫页三档检测；引用计数句柄防 UAF \\
+安装程序 & Rust 1.98.1 + eframe/egui 0.29 & 跨平台声明式 UI，单文件 4.54 MiB；\file{winreg} 与 \file{windows-sys} 直接操作注册表、令牌、计划任务 \\
+构建脚本 & PowerShell 7.6.4 & 定位 vswhere、导入 vcvars 环境、调 \code{cl.exe} 与 \code{rc.exe} \\
+测试脚本 & PowerShell + Python 3.13 & 功能用例、内存矩阵；差分测试用 Python 驱动两个 shell 并比对 \\
+文档排版 & XeLaTeX + ctex & 中文排版与代码高亮（即本文档） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{为什么是 C}
+
+这个项目的核心约束是“贴着操作系统写”。shell 要做的事——创建进程、接管道、改文件描述符、读控制台、查令牌、拿文件元数据——在 Win32 里全是一组组句柄与错误码。用 C 写，函数调用与系统调用几乎一一对应，出问题时可以顺着 \code{GetLastError()} 一路查到具体 API；换成带运行时的语言，中间会多出分配器、异常、字符串对象几层，反而更难解释“为什么这条管道在子进程里是断的”。
+
+C 的代价是内存安全要自己负责。这个代价在本项目里是用工程手段偿还的：所有分配走统一入口并记账（第 7 章），结构化对象一律引用计数并带弱引用，检测器能在三种强度下验证“零泄漏、零悬垂访问”。
+
+\section{为什么安装程序用 Rust}
+
+安装程序要做的是：画一个像样的界面、复制文件、改系统 \code{PATH}、写注册表、注册以 SYSTEM 运行的计划任务、并在失败时给出人能看懂的原因。这些工作与 shell 的核心逻辑无关，却是用户对这个软件的第一印象。Rust 在这里的优势很直接：\file{eframe} 与 \file{egui} 让界面代码在一千行以内就能做出三页向导；\file{windows-sys} 直接绑定 Win32 而不需要额外的运行时；\code{cargo build --release} 产出单个 exe，把图标与版本资源通过 \file{build.rs} 编进去。
+
+两部分共享的只有协议定义与产品名，不存在“同一份逻辑用两种语言写两遍”的问题。
+
+\section{安装器界面}
+
+安装器是即时模式界面，版面按 8pt 网格排：窗口 820×640（最小 760×560），页边距 24，控件高 28，字号只用 11、12、13、15、18、24 六档。不画圆角、不加阴影，层级只靠底色（\code{\#16181c} 页面、\code{\#1e2126} 标题栏与底栏、\code{\#23272e} 输入框）与 1px 描边维持，避免“阴影 + 圆角 + 彩色块”三种手段同时抢注意力。
+
+\begin{table}[H]
+\centering\small
+\caption{安装器四个版块}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{版块} & \textbf{高度} & \textbf{内容} \\
+\midrule
+标题栏 & 68 & 32px 图标、产品名 18 号、版本行 11 号、右侧权限徽标与提权按钮 \\
+步骤条 & 44 & \code{1 选择位置 > 2 安装 > 3 完成}；当前步强调色，已过步绿色，未到步弱化 \\
+内容区 & 自适应 & 单列；区块间距 24，行距 4/8；三页见第 5 章 \\
+底栏 & 52 & 左侧 11 号说明，右侧 28px 按钮（主动作在最右） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+颜色不是凭肉眼定的。安装器目录下有一份 \file{design-tokens.json}，把每个“前景/背景”色对与阈值交给脚本，
+由脚本按 WCAG 相对亮度公式实算：正文不低于 4.5:1，边框与图形不低于 3:1。
+
+\begin{table}[H]
+\centering\small
+\caption{安装器色板的实测对比度}
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+\textbf{前景} & \textbf{背景} & \textbf{实测} & \textbf{用途} \\
+\midrule
+\code{\#e6e9ee} & \code{\#16181c} & 14.6:1 & 正文 \\
+\code{\#a7afba} & \code{\#16181c} & 8.03:1 & 次要正文 \\
+\code{\#8a93a1} & \code{\#16181c} & 5.73:1 & 辅助文字 \\
+\code{\#ffffff} & \code{\#2f6feb} & 4.57:1 & 主按钮文字 \\
+\code{\#6a7482} & \code{\#23272e} & 3.16:1 & 输入框边框 \\
+\code{\#2f6feb} & \code{\#16181c} & 3.89:1 & 强调描边 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+上表每行都来自脚本输出，不是手写的估计值；全部 27 个色对与判定阈值记在安装器目录的 《工程手册》第 6 章里。
+
+安装输出这个数据区把五种状态都画了出来：空（说明“还没有输出”与下一步）、加载（执行页 300ms 后出现进度环并计时）、错误（结果页列前五条失败步骤，主按钮变“重试”）、无权限（选择位置页黄色提示条加提权按钮）、满溢（只渲染最近 400 行并提示总行数，“复制全部”可取完整文本）。控件六态齐全，聚焦态是按钮外扩 2px 的 1px 强调色描边——egui 默认不给按钮画焦点框，这一笔得自己补，否则键盘用户看不见自己在哪。文案一律用动词短语：“安装”“卸载”“确认卸载”“检查状态”“恢复默认”“复制”“重试”“完成”。
+
+\section{依赖策略}
+
+整个项目刻意保持零第三方 C 库：
+
+\begin{itemize}
+  \item \textbf{不用 PCRE/RE2}：正则只服务 \code{grep}、\code{sed}、\code{expr} 三处，需求集中在 POSIX ERE，自研回溯引擎约一千行，行为可控且可逐条差分；
+  \item \textbf{不用 OpenSSL}：摘要与哈希表直接走 CNG，避免携带一份加密库；
+  \item \textbf{不用 readline}：交互编辑（历史、退格、方向键）由自己处理控制台输入，避免为一个 shell 引入 GPL 组件；
+  \item \textbf{不用 getopt}：各命令的选项解析是十几行的显式循环，比引一个库更容易对齐 GNU 的“选项可合并、可后置”细节。
+\end{itemize}
+
+结果是 release 构建只有一个约 0.86 MiB 的 exe，链接 \file{advapi32}、\file{bcrypt}、\file{user32}、\file{shell32}、\file{ole32}、\file{version} 六个系统库，运行时只需要 VC++ 运行库（\file{vcruntime140.dll}，现代 Windows 上通常已存在）。
+
+\section{工具链清单}
+
+\begin{table}[H]
+\centering\small
+\caption{构建与开发工具}
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+\textbf{工具} & \textbf{本机版本} & \textbf{是否必需} & \textbf{用途} \\
+\midrule
+Visual Studio 2022（C++ 桌面开发） & MSVC 19.44.35229 & 必需 & 编译器 \code{cl.exe}、链接器、C 运行库 \\
+Windows SDK & 随 VS 安装 & 必需 & \code{rc.exe}（资源编译）、系统头与库 \\
+PowerShell & 7.6.4 & 必需 & 运行 \file{build.ps1} 与发布脚本 \\
+Rust 工具链 & cargo 1.98.1 & 仅安装程序 & 构建 \file{winshell-installer.exe} \\
+Python & 3.13.16 & 仅开发期 & 图标生成与开发期差分脚本，不随发行包 \\
+Git for Windows & 任意近期版本 & 仅开发期 & 提供 bash 与 GNU 工具作为差分基准 \\
+XeLaTeX（MiKTeX） & 随发行版 & 仅本文档 & 排版 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\notebox{\textbf{一个容易踩的坑}：系统目录 \wpath{C:\Windows\System32\bash.exe} 是 WSL 的存根，未安装发行版时执行它只会报错。差分测试因此固定使用 \wpath{C:\Program Files\Git\bin\bash.exe}，并在脚本里显式传入 \code{--noprofile --norc}，避免用户的 \file{.bashrc} 影响结果。}
+
+% ================================================================ 第 3 章
+
