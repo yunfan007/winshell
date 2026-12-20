@@ -126,10 +126,18 @@ static int month_value(const char *s) {
 static int version_cmp(const char *a, const char *b) {
     while (*a && *b) {
         if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
-            unsigned long long va = 0, vb = 0;
-            while (isdigit((unsigned char)*a)) va = va * 10 + (unsigned)(*a++ - '0');
-            while (isdigit((unsigned char)*b)) vb = vb * 10 + (unsigned)(*b++ - '0');
-            if (va != vb) return va < vb ? -1 : 1;
+            const char *ae = a, *be = b;
+            while (isdigit((unsigned char)*ae)) ae++;
+            while (isdigit((unsigned char)*be)) be++;
+            const char *as = a, *bs = b;
+            while (as < ae - 1 && *as == '0') as++;
+            while (bs < be - 1 && *bs == '0') bs++;
+            size_t alen = (size_t)(ae - as), blen = (size_t)(be - bs);
+            if (alen != blen) return alen < blen ? -1 : 1;
+            int digits = memcmp(as, bs, alen);
+            if (digits != 0) return digits < 0 ? -1 : 1;
+            a = ae;
+            b = be;
             continue;
         }
         if (*a != *b) return (unsigned char)*a < (unsigned char)*b ? -1 : 1;
@@ -256,6 +264,7 @@ int applet_sort(int argc, char **argv) {
         }
     }
     int first_operand = i;
+    int status = 0;
     strvec all;
     sv_init(&all);
     if (i >= argc) {
@@ -275,7 +284,13 @@ int applet_sort(int argc, char **argv) {
             }
             strbuf sb;
             sb_init(&sb);
-            fs_read_all(h, &sb);
+            if (fs_read_all(h, &sb) < 0) {
+                errf("sort: cannot read %s: %s\n", argv[i], ws_strerror());
+                if (h != ws_io->in) fs_close(h);
+                sb_free(&sb);
+                sv_free(&all);
+                return 2;
+            }
             if (h != ws_io->in) fs_close(h);
             strvec part;
             sv_init(&part);
@@ -325,8 +340,10 @@ int applet_sort(int argc, char **argv) {
         sb_addc(&outbuf, sort_zero ? '\0' : '\n');
     }
     if (outfile) {
-        if (xwrite_str(outfile, outbuf.data ? outbuf.data : "", outbuf.len, 0) < 0)
+        if (xwrite_str(outfile, outbuf.data ? outbuf.data : "", outbuf.len, 0) < 0) {
             errf("sort: cannot write %s: %s\n", outfile, ws_strerror());
+            status = 2;
+        }
     } else {
         io_write(ws_io, 0, outbuf.data ? outbuf.data : "", outbuf.len);
     }
@@ -337,7 +354,7 @@ int applet_sort(int argc, char **argv) {
     }
     xfree(recs);
     sv_free(&all);
-    return 0;
+    return status;
 }
 
 /* ------------------------------------------------------------------ uniq */
@@ -362,6 +379,7 @@ int applet_uniq(int argc, char **argv) {
     int count = 0, only_dup = 0, only_uniq = 0, icase = 0;
     int skip_fields = 0, skip_chars = 0, width = 0;
     int i = 1;
+    int status = 0;
     for (; i < argc; i++) {
         if (argv[i][0] != '-' || !argv[i][1]) break;
         if (strncmp(argv[i], "-f", 2) == 0) {
@@ -412,7 +430,12 @@ int applet_uniq(int argc, char **argv) {
     }
     strbuf sb;
     sb_init(&sb);
-    fs_read_all(h, &sb);
+    if (fs_read_all(h, &sb) < 0) {
+        errf("uniq: %s: %s\n", infile, ws_strerror());
+        if (h != ws_io->in) fs_close(h);
+        sb_free(&sb);
+        return 1;
+    }
     if (h != ws_io->in) fs_close(h);
     strvec lines;
     sv_init(&lines);
@@ -449,15 +472,17 @@ int applet_uniq(int argc, char **argv) {
         k += run;
     }
     if (outfile) {
-        if (xwrite_str(outfile, out.data ? out.data : "", out.len, 0) < 0)
+        if (xwrite_str(outfile, out.data ? out.data : "", out.len, 0) < 0) {
             errf("uniq: %s: %s\n", outfile, ws_strerror());
+            status = 1;
+        }
     } else {
         io_write(ws_io, 0, out.data ? out.data : "", out.len);
     }
     sb_free(&out);
     sv_free(&lines);
     sb_free(&sb);
-    return 0;
+    return status;
 }
 
 /* ------------------------------------------------------------------- cut */
@@ -579,7 +604,12 @@ int applet_cut(int argc, char **argv) {
     }
     strbuf sb;
     sb_init(&sb);
-    fs_read_all(h, &sb);
+    if (fs_read_all(h, &sb) < 0) {
+        errf("cut: %s: %s\n", path, ws_strerror());
+        if (h != ws_io->in) fs_close(h);
+        sb_free(&sb);
+        return 1;
+    }
     if (h != ws_io->in) fs_close(h);
     strvec lines;
     sv_init(&lines);

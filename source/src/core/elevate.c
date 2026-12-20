@@ -49,7 +49,7 @@ static int installed_daemon_path(wchar_t *out, size_t capacity) {
     if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WinShell", L"InstallDir",
                      RRF_RT_REG_SZ, NULL, dir, &size) != ERROR_SUCCESS)
         return -1;
-    if (swprintf_s(out, capacity, L"%s\\winshelld.exe", dir) < 0) return -1;
+    if (ws_swprintf(out, capacity, L"%ls\\winshelld.exe", dir) < 0) return -1;
     return 0;
 }
 
@@ -118,13 +118,13 @@ static int server_is_trusted(HANDLE pipe) {
     if (QueryFullProcessImageNameW(process, 0, image, &size)) {
         wchar_t installed[MAX_PATH];
         if (installed_daemon_path(installed, MAX_PATH) == 0 &&
-            _wcsicmp(installed, image) == 0) {
+            ws_wcsicmp(installed, image) == 0) {
             trusted = process_runs_as_system(process);
         } else {
             wchar_t dir[MAX_PATH], sibling[MAX_PATH];
             if (own_directory(dir, MAX_PATH) == 0 &&
-                swprintf_s(sibling, MAX_PATH, L"%s\\winshelld.exe", dir) >= 0 &&
-                _wcsicmp(sibling, image) == 0) {
+                ws_swprintf(sibling, MAX_PATH, L"%ls\\winshelld.exe", dir) >= 0 &&
+                ws_wcsicmp(sibling, image) == 0) {
                 /* dev layout: the daemon lives in the same directory as this
                    shell, which the user already trusts enough to execute */
                 trusted = 1;

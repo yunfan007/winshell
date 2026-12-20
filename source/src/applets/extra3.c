@@ -5,55 +5,29 @@
  *
  * 注意点
  *   - dd 的 bs/count/skip/seek 语义按 GNU，统计行输出到 stderr；
- *   - factor 用 Pollard rho + Miller-Rabin；x64 用 _umul128/_udiv128，
- *     x86（ASan 构建）回退到加倍的模乘，慢但精确；
+ *   - factor 用 Pollard rho + Miller-Rabin；GCC 的 __uint128_t 提供精确
+ *     的 64 位模乘，并由编译器生成目标机器乘除指令；
  *   - shred 覆写后仍可能被日志/影子副本保留，手册里明写不承诺物理擦除；
  *   - numfmt 只做 SI/IEC 的常用换算，不实现 GNU 的全部字段选项。
  * ==========================================================================*/
 #include "shell.h"
-#include <intrin.h>
 #include <math.h>
 #include <ctype.h>
 #include <io.h>
 #include <stdlib.h>
+#include <limits.h>
 
 /* ---------------------------------------------------------------- factor */
 
-/* 64 bit arithmetic helpers. MSVC has no __int128; on x64/arm64 the wide
-   multiply and divide are single intrinsics. The 32-bit toolchain (used for the
-   ASan build, which has no x86_64 runtime here) has no __umul128/__udiv128, so
-   it falls back to add-and-double, which is slower but exact. */
-#if defined(_M_X64) || defined(_M_ARM64)
-static unsigned __int64 mulmod(unsigned __int64 a, unsigned __int64 b, unsigned __int64 m) {
-    unsigned __int64 hi = 0, rem = 0;
-    unsigned __int64 lo = _umul128(a, b, &hi);
-    if (hi == 0) return lo % m;
-    _udiv128(hi, lo, m, &rem);
-    return rem;
-}
-#else
-/* (a + b) % m for a < m and b < m, without overflowing 64 bits */
-static unsigned __int64 addmod(unsigned __int64 a, unsigned __int64 b, unsigned __int64 m) {
-    if (a >= m - b) return a - (m - b);
-    return a + b;
-}
-
-static unsigned __int64 mulmod(unsigned __int64 a, unsigned __int64 b, unsigned __int64 m) {
+/* GCC's 128-bit integer keeps Pollard-rho modular multiplication exact while
+   compiling to the native x86-64 multiply/divide sequence. */
+static uint64_t mulmod(uint64_t a, uint64_t b, uint64_t m) {
     if (m == 1) return 0;
-    unsigned __int64 r = 0;
-    a %= m;
-    b %= m;
-    while (b) {
-        if (b & 1) r = addmod(r, a, m);
-        a = addmod(a, a, m);
-        b >>= 1;
-    }
-    return r;
+    return (uint64_t)(((__uint128_t)a * (__uint128_t)b) % (__uint128_t)m);
 }
-#endif
 
-static unsigned __int64 powmod(unsigned __int64 b, unsigned __int64 e, unsigned __int64 m) {
-    unsigned __int64 r = 1;
+static uint64_t powmod(uint64_t b, uint64_t e, uint64_t m) {
+    uint64_t r = 1;
     b %= m;
     while (e) {
         if (e & 1) r = mulmod(r, b, m);
@@ -64,21 +38,21 @@ static unsigned __int64 powmod(unsigned __int64 b, unsigned __int64 e, unsigned 
 }
 
 /* Miller-Rabin with the twelve bases that are proven enough below 2^64 */
-static int is_prime64(unsigned __int64 n) {
-    static const unsigned __int64 base[] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37};
+static int is_prime64(uint64_t n) {
+    static const uint64_t base[] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37};
     if (n < 2) return 0;
     for (int i = 0; i < 12; i++) {
         if (n == base[i]) return 1;
         if (n % base[i] == 0) return 0;
     }
-    unsigned __int64 d = n - 1;
+    uint64_t d = n - 1;
     int s = 0;
     while ((d & 1) == 0) {
         d >>= 1;
         s++;
     }
     for (int i = 0; i < 12; i++) {
-        unsigned __int64 x = powmod(base[i], d, n);
+        uint64_t x = powmod(base[i], d, n);
         if (x == 1 || x == n - 1) continue;
         int witness_ok = 0;
         for (int r = 1; r < s; r++) {
@@ -93,9 +67,9 @@ static int is_prime64(unsigned __int64 n) {
     return 1;
 }
 
-static unsigned __int64 gcd64(unsigned __int64 a, unsigned __int64 b) {
+static uint64_t gcd64(uint64_t a, uint64_t b) {
     while (b) {
-        unsigned __int64 t = a % b;
+        uint64_t t = a % b;
         a = b;
         b = t;
     }
@@ -103,15 +77,15 @@ static unsigned __int64 gcd64(unsigned __int64 a, unsigned __int64 b) {
 }
 
 /* Pollard rho with Brent's cycle detection; returns n when it gives up */
-static unsigned __int64 pollard64(unsigned __int64 n) {
+static uint64_t pollard64(uint64_t n) {
     if ((n & 1) == 0) return 2;
-    for (unsigned __int64 c = 1; c < 64; c++) {
-        unsigned __int64 x = 2, y = 2, d = 1;
+    for (uint64_t c = 1; c < 64; c++) {
+        uint64_t x = 2, y = 2, d = 1;
         while (d == 1) {
             x = (mulmod(x, x, n) + c) % n;
             y = (mulmod(y, y, n) + c) % n;
             y = (mulmod(y, y, n) + c) % n;
-            unsigned __int64 diff = x > y ? x - y : y - x;
+            uint64_t diff = x > y ? x - y : y - x;
             d = gcd64(diff, n);
             if (d == n) break;
         }
@@ -122,13 +96,13 @@ static unsigned __int64 pollard64(unsigned __int64 n) {
 
 #define FACTOR_MAX 64u
 
-static void factor_collect(unsigned __int64 n, unsigned __int64 *out, unsigned *cnt) {
+static void factor_collect(uint64_t n, uint64_t *out, unsigned *cnt) {
     if (n <= 1 || *cnt >= FACTOR_MAX) return;
     if (is_prime64(n)) {
         out[(*cnt)++] = n;
         return;
     }
-    unsigned __int64 d = pollard64(n);
+    uint64_t d = pollard64(n);
     if (d == n) {
         out[(*cnt)++] = n; /* could not split it: report the composite as is */
         return;
@@ -138,7 +112,7 @@ static void factor_collect(unsigned __int64 n, unsigned __int64 *out, unsigned *
 }
 
 static int u64_cmp(const void *a, const void *b) {
-    unsigned __int64 x = *(const unsigned __int64 *)a, y = *(const unsigned __int64 *)b;
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return x < y ? -1 : (x > y ? 1 : 0);
 }
 
@@ -148,9 +122,9 @@ static void factor_one(unsigned long long v) {
         out("\n");
         return;
     }
-    unsigned __int64 f[FACTOR_MAX];
+    uint64_t f[FACTOR_MAX];
     unsigned cnt = 0;
-    factor_collect((unsigned __int64)v, f, &cnt);
+    factor_collect((uint64_t)v, f, &cnt);
     qsort(f, cnt, sizeof(f[0]), u64_cmp);
     for (unsigned i = 0; i < cnt; i++) outf(" %llu", f[i]);
     out("\n");
@@ -256,8 +230,10 @@ static int dd_scale(const char *s, unsigned long long *out) {
         }
     }
     char *end = NULL;
+    if (!isdigit((unsigned char)*s)) return -1;
+    errno = 0;
     unsigned long long n = strtoull(s, &end, 10);
-    if (end != unit) return -1;
+    if (errno == ERANGE || end != unit || end == s || n > ULLONG_MAX / mul) return -1;
     *out = n * mul;
     return 0;
 }
@@ -325,6 +301,17 @@ static int dd_parse(int argc, char **argv, dd_opts *o) {
             errf("dd: unrecognized operand '%s'\n", a);
             return -1;
         }
+    }
+    /* This implementation caps bs at 64 MiB and passes offsets to the signed
+       LARGE_INTEGER API. Reject block counts that cannot be represented before
+       opening/truncating either operand. */
+    unsigned long long block_size = o->bs > 64ULL * 1024 * 1024
+                                        ? 64ULL * 1024 * 1024
+                                        : o->bs;
+    if (o->skip > ULLONG_MAX / block_size ||
+        o->seek > (unsigned long long)LLONG_MAX / block_size) {
+        errf("dd: skip/seek value is too large\n");
+        return -1;
     }
     return 0;
 }

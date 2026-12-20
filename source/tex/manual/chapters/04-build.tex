@@ -2,23 +2,24 @@
 
 \section{环境准备}
 
-需要三样东西，缺一不可：
+C 主程序与守护进程只使用 GCC/MinGW-w64，不再使用 MSVC 的 C 编译器。需要：
 
 \begin{enumerate}
-  \item \textbf{Visual Studio 2022}，安装时勾选“使用 C++ 的桌面开发”（提供 \code{cl.exe}、链接器与 C 运行库）；
-  \item \textbf{Windows SDK}（随 VS 安装，提供 \code{rc.exe} 与系统库）；
-  \item \textbf{PowerShell 7}（\code{pwsh}），\file{build.ps1} 依赖 7.x 的语法。
+  \item \textbf{WinLibs GCC 16.2 / MinGW-w64 14 / UCRT}（x86\_64 目标），提供 \code{gcc.exe} 与资源编译器 \code{windres.exe}；
+  \item \textbf{PowerShell 7}（\code{pwsh}），\file{build.ps1} 依赖 7.x 的语法；
+  \item 仅构建 Rust 安装程序时还需要 \textbf{Rust stable MSVC} 与 \textbf{Visual Studio Build Tools / Windows SDK}（作为 Rust MSVC 的链接器与 \code{rc.exe}）；只编 C 主程序不需要 VS。
 \end{enumerate}
 
-验证：
+最省事的是直接安装项目随附的离线工具包（见第 \ref{sec:offline} 节）。装好后可在新的 PowerShell 7 会话里验证：
 
 \begin{shellcode}
-where.exe cl      # 找不到是正常的，build.ps1 会自己导入 vcvars 环境
-pwsh -v           # 需要 7.x
-vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+gcc --version        # 需要 GCC 16.x
+gcc -dumpmachine     # 应为 x86_64-w64-mingw32
+windres --version
+pwsh -v              # 需要 7.x
 \end{shellcode}
 
-\code{vswhere.exe} 位于 Windows 的 \wpath{Program Files (x86)\Microsoft Visual Studio\Installer} 目录下，\file{build.ps1} 从系统环境变量取得该目录再定位最新 VS 安装，不写死盘符；随后读取 \code{vcvars64.bat} 的环境变量（不启动子 shell 常驻，而是把 \code{set} 的输出逐行导入当前进程），因此不会污染用户的终端。
+\file{build.ps1} 会先在 \code{PATH} 中按 \code{x86\_64-w64-mingw32-gcc.exe}、\code{gcc.exe} 的顺序查找，并把 \code{-dumpmachine} 必须匹配 \code{x86\_64-w64-mingw32} 作为硬条件；若 \code{PATH} 中找不到，还会回退到离线安装脚本的默认位置 \wpath{\%LOCALAPPDATA\%\textbackslash WinShell\textbackslash toolchains\textbackslash gcc\textbackslash mingw64\textbackslash bin}。GCC 主版本低于 16 时直接报错，因为源码基线是 C23。
 
 \section{一步构建}
 
@@ -29,7 +30,7 @@ pwsh -NoProfile -File .\build.ps1
 
 构建脚本以自身所在目录为锚点，项目内的源码、资源、输出和清理路径一律使用相对路径；移动项目目录或更换盘符后不需要修改脚本。
 
-成功时输出两行 \code{[build] ok}，产物为：
+成功时输出 \code{[build] OK -> build\textbackslash winshell.exe} 与 \code{[build] OK -> build\textbackslash winshelld.exe}，产物为：
 
 \begin{table}[H]
 \centering\small
@@ -38,9 +39,9 @@ pwsh -NoProfile -File .\build.ps1
 \toprule
 \textbf{产物} & \textbf{体积} & \textbf{说明} \\
 \midrule
-\file{build/winshell.exe} & 约 0.67 MiB & 主程序，含图标与 \code{VERSIONINFO}，链接 6 个系统库 \\
-\file{build/winshelld.exe} & 161,792 B & 提权守护进程，独立 \code{main()}，只进自身源码 \\
-\file{build/obj/*.obj} & — & 中间产物，可安全删除 \\
+\file{build/winshell.exe} & 约 0.94 MiB（985,120 B） & 主程序，C23 + LTO，含图标与 \code{VERSIONINFO}，链接 6 个系统库 \\
+\file{build/winshelld.exe} & 223,648 B & 提权守护进程，独立 \code{main()}，只进自身源码 \\
+\file{build/obj/*.o} & — & GCC 目标文件与 \file{app.o}/\file{daemon-resource.o}，可安全删除 \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -53,7 +54,7 @@ pwsh -NoProfile -File .\build.ps1
 pwsh -NoProfile -File .\build-menu.ps1
 \end{shellcode}
 
-菜单里用 \code{↑/↓} 移动，\code{Space} 或数字键 \code{1--4} 勾选，\code{A} 全选，\code{N} 全不选，\code{C} 在 release/debug/asan 之间切换，\code{Enter} 开始，\code{Q} 或 \code{Esc} 退出。安装包会自动依赖主程序；debug/asan 下安装包不可用，菜单会把它标成 \code{[!]} 并自动取消。
+菜单里用 \code{↑/↓} 移动，\code{Space} 或数字键 \code{1--4} 勾选，\code{A} 全选，\code{N} 全不选，\code{C} 在 release/debug/analyze 之间切换，\code{Enter} 开始，\code{Q} 或 \code{Esc} 退出。安装包会自动依赖主程序；debug/analyze 下安装包不可用，菜单会把它标成 \code{[!]} 并自动取消。菜单底部会显示 \code{pwsh}、\code{gcc}、\code{cargo}、\code{xelatex}、\code{lake} 是否可用。
 
 需要自动化时使用非交互参数：
 
@@ -66,12 +67,12 @@ pwsh -NoProfile -File .\build-menu.ps1 -Only manual -Config release
 \section{build.ps1 做了什么}
 
 \begin{enumerate}
-  \item \term{定位工具链}：\code{vswhere} 找 VS，选 \code{vcvars64.bat}（x86 时用 \code{vcvars32.bat}）；若当前环境没有 \code{cl.exe}，导入 vcvars 输出的环境变量。
+  \item \term{定位工具链}：在 \code{PATH} 与离线工具包默认目录中查找 \code{x86\_64-w64-mingw32} 目标的 GCC 16+，并从同一目录定位 \code{windres.exe}。
   \item \term{收集源文件}：递归扫 \file{src} 下的 \code{*.c}，按完整路径排序（保证编译顺序稳定，便于比对日志）。\file{src/daemon} 下的文件单独成组，因为守护进程有自己的 \code{main()}；\file{src/wire} 同时进两个目标。
-  \item \term{编译资源}：\code{Find-Rc} 先在 \code{WindowsSdkBinPath} 里找 \code{x64/rc.exe}，找不到就扫描系统 \code{Program Files (x86)} 下 \code{Windows Kits/10/bin}（目录本身从环境变量取得），二者都失败时直接报错——宁可构建失败，也不要产出一个没有图标的 exe。
-  \item \term{编译主程序}：一次 \code{cl.exe} 调用传入全部源文件（不做增量，32 个文件全量编译约十几秒），\code{/Fo} 指向 \file{obj}，链接阶段加入 \file{app.res} 与系统库。
-  \item \term{编译守护进程}：同样的编译选项，源文件换成 \file{daemon} 加 \file{wire}，链接 \file{daemon.res}。
-  \item \term{ASan 特例}：\code{-Config asan} 时自动切到 x86（本机只装了 32 位 ASan 运行库），并把 \file{clang_rt.asan_dynamic-i386.dll} 复制到产物旁边，否则 exe 起不来。
+  \item \term{编译资源}：用 \code{windres} 把 \file{assets/app.rc} 与 \file{assets/daemon.rc} 编成 COFF 目标文件 \file{app.o}、\file{daemon-resource.o}，随各自目标链接。
+  \item \term{编译主程序}：每个 \code{*.c} 单独调用一次 \code{gcc -c}，对象按相对路径命名存入 \file{build/obj}（守护进程对象在 \file{build/obj/daemon}），最后统一链接；主程序额外使用 \code{-municode} 以 \code{wmain} 作为入口。
+  \item \term{编译守护进程}：同样的编译选项，源文件换成 \file{daemon} 加 \file{wire}，链接 \file{daemon-resource.o}。
+  \item \term{analyze 配置}：\code{-Config analyze} 在 \code{-O1 -g3} 基础上加入 GCC \code{-fanalyzer}，对每个翻译单元做路径敏感静态分析；WinLibs GCC 不附带 AddressSanitizer 运行库（\file{libasan}），因此不提供 ASan 档。
 \end{enumerate}
 
 \section{编译选项逐条解释}
@@ -83,46 +84,62 @@ pwsh -NoProfile -File .\build-menu.ps1 -Only manual -Config release
 \toprule
 \textbf{选项} & \textbf{作用与原因} \\
 \midrule
-\code{/std:c11} & 用 C11（含 \code{\_Static\_assert}、匿名联合、\code{stdint.h}），不启用 MSVC 的 C23 预览语义 \\
-\code{/utf-8} & 源文件与执行字符集都按 UTF-8 解析；不加这项，源码里的中文手册文本会被按 GBK 解释成乱码 \\
-\code{/W4} & 四档警告；可另用 \code{cl /analyze} 做静态检查 \\
-\code{/permissive-} & 关闭 MSVC 的宽松模式，提早暴露不符合标准的写法 \\
-\code{/external:W0} & 压掉系统头文件里的告警（否则 \code{consoleapi.h} 的 SAL 注解会淹没有效信息） \\
-\code{/wd4100} & 关掉“未使用形参”：applet 统一签名需要接收 \code{argc/argv/env}，用不到也必须占位 \\
-\code{/DUNICODE /D_UNICODE} & 让 \code{TCHAR} 系列宏展开成 \code{W} 版本；源码里仍显式写 \code{*W} 函数，这项只是兜底 \\
-\code{/DWIN32\_LEAN\_AND\_MEAN} & 不引入 \code{winsock.h} 等无关头，缩短编译时间、减少宏污染 \\
-\code{/O2 /GL} & 速度优先的内联与全程序优化；\code{/LTCG} 在链接期跨文件内联，实测让 \code{wc} 的内层循环少一次间接调用 \\
-\code{/GS /guard:cf} & 栈保护与控制流保护，属于零成本或近零成本的加固 \\
-\code{/OPT:REF /OPT:ICF} & 去掉未引用函数、合并相同函数体；不这么做，104 个 applet 的公共前缀会重复占空间 \\
-\code{/MD} & 动态链接 CRT；换成 \code{/MT} 体积会增加约 200 KB，且与 \code{/fsanitize=address} 不兼容 \\
+\code{-std=c23} & 按 ISO C23 编译；使用 C23 的 \code{static\_assert}、\code{thread\_local} 等关键字 \\
+\code{-Wall -Wextra -Wpedantic} & 打开 GCC 的主要告警集合，并坚持 ISO 方言；\code{-Wformat=2}、\code{-Wshadow}、\code{-Wconversion} 另外补查格式串、遮蔽与隐式符号转换 \\
+\code{-Wno-unused-parameter} & 关掉“未使用形参”：applet 统一签名需要接收 \code{argc/argv}，用不到也必须占位 \\
+\code{-fno-common -fno-strict-aliasing} & 关闭 C 的公共符号合并与严格别名假设，避免旧代码布局在 LTO 下被重排 \\
+\code{-mtune=generic} & 面向通用 x86-64 调优，不假设构建机支持 AVX 等新指令 \\
+\code{-DMINGW\_HAS\_SECURE\_API=1} & 让 MinGW-w64 头文件暴露 UCRT 的安全 API（如 \code{localtime\_s}） \\
+\code{-DUNICODE -D\_UNICODE} & 让 \code{TCHAR} 系列宏展开成 \code{W} 版本；源码里仍显式写 \code{*W} 函数，这项只是兜底 \\
+\code{-DWIN32\_LEAN\_AND\_MEAN} & 不引入 \code{winsock.h} 等无关头，缩短编译时间、减少宏污染 \\
+\code{-D\_WIN32\_WINNT=0x0A00} & 目标平台基线为 Windows 10/11 \\
+\code{-O3 -flto} & 速度优先优化与全程序优化；\code{-fuse-linker-plugin} 在链接期启用 LTO 插件，跨文件内联 applet 公共前缀 \\
+\code{-ffunction-sections -fdata-sections} & 每个函数/数据放进独立节，配合链接器 \code{--gc-sections} 回收未引用代码 \\
+\code{-fstack-protector-strong -fstack-clash-protection} & 栈金丝雀与栈大页探测，缓解栈溢出；均属于 Windows x64 GCC 支持的加固项 \\
+\code{-foptimize-sibling-calls -fipa-icf} & 尾调用优化与相同代码折叠，减少递归展开与重复函数体 \\
+\code{-static -static-libgcc} & 静态链接 GCC 运行库，分发时不依赖 \file{libgcc\_seh-6.dll} 等额外 DLL \\
+\code{-Wl,--dynamicbase -Wl,--high-entropy-va -Wl,--nxcompat} & PE 的 ASLR、高熵地址与 DEP 标记，配合 Windows 系统级缓解 \\
+\code{-municode} & 主程序入口使用 \code{wmain}，由运行库把 Unicode 命令行转成 UTF-8 友好的宽字符入口 \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-debug 配置换成 \code{/Od /MDd /Zi /RTC1}（运行期检查未初始化变量、栈帧损坏），asan 配置换成 \code{/Od /MD /Zi /fsanitize=address}。三者的产物分别落在 \file{build}、\file{build/debug-x64}、\file{build/asan-x86}，互不覆盖。
+debug 配置换成 \code{-O0 -g3 -fno-omit-frame-pointer} 并静态链接 libgcc；analyze 配置换成 \code{-O1 -g3 -fanalyzer -fno-omit-frame-pointer}，同样静态链接 libgcc。三者的产物分别落在 \file{build}、\file{build/debug-x64}、\file{build/analyze-x64}，互不覆盖。
 
 \section{手工编译}
 
-不想用脚本时，开着“x64 Native Tools Command Prompt for VS 2022”执行：
+不想用脚本时，在 \file{source} 目录下先用 \code{windres} 编资源，再用 \code{gcc} 逐个编译并链接即可；下面是一组等价命令（PowerShell 7）：
 
 \begin{shellcode}
-rc /nologo /fo build\obj\app.res assets\app.rc
+windres -I assets -i assets\app.rc -O coff -o build\obj\app.o
+windres -I assets -i assets\daemon.rc -O coff -o build\obj\daemon-resource.o
 
-cl /nologo /std:c11 /utf-8 /W4 /permissive- /Iinclude ^
-   /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE /O2 /MD /GL ^
-   src\main.c src\core\*.c src\applets\*.c src\wire\*.c ^
-   /Fe:build\winshell.exe /link /LTCG /OPT:REF /OPT:ICF ^
-   build\obj\app.res advapi32.lib bcrypt.lib user32.lib shell32.lib ole32.lib version.lib
+$flags = '-std=c23 -O3 -flto -Wall -Wextra -Wpedantic -Wformat=2 -Wshadow -Wconversion',
+         '-Wno-unused-parameter -fno-common -fno-strict-aliasing -mtune=generic',
+         '-ffunction-sections -fdata-sections -fstack-protector-strong',
+         '-fstack-clash-protection -foptimize-sibling-calls -fipa-icf',
+         '-DMINGW_HAS_SECURE_API=1 -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE',
+         '-D_WIN32_WINNT=0x0A00 -Iinclude'
+$shellSrc = Get-ChildItem src -Recurse -Filter *.c |
+    Where-Object { $_.FullName -notmatch '\\src\\(daemon|wire)\\' }
+$shellObj = foreach ($f in $shellSrc) {
+    $o = 'build\obj\' + ($f.FullName.Substring((Get-Location).Path.Length + 1) -replace '[\\/]', '__' -replace '\.c$', '.o')
+    gcc @flags -c $f.FullName -o $o; $o
+}
+gcc -static -static-libgcc -flto -fuse-linker-plugin -municode `
+    -Wl,--gc-sections -Wl,--dynamicbase -Wl,--high-entropy-va -Wl,--nxcompat `
+    @shellObj build\obj\app.o -o build\winshell.exe `
+    -ladvapi32 -lbcrypt -luser32 -lshell32 -lole32 -lversion
 \end{shellcode}
 
-守护进程同样的选项，源文件换成 \wpath{src\daemon\*.c} 加 \wpath{src\wire\*.c}，资源换成 \file{daemon.res}，链接 \code{advapi32.lib bcrypt.lib shell32.lib}。
+守护进程同样的选项，源文件换成 \wpath{src\daemon\*.c} 加 \wpath{src\wire\*.c}，资源换成 \file{daemon-resource.o}，链接 \code{-ladvapi32 -lbcrypt -lshell32}，不加 \code{-municode}。
 
 \section{图标与版本资源}
 
 图标不是“随便放个 ico”，它涉及三个容易踩的坑，全部已在脚本里处理：
 
 \begin{enumerate}
-  \item \warn{rc.exe 打不开含非 ASCII 的路径}。仓库位于 \wpath{F:} 盘的“个人项目”目录下，把绝对路径写进 \code{.rc} 或作为命令行参数传给 \code{rc.exe}，它会打印半截路径后报 “could not open”。主程序因此用相对路径（工作目录即仓库根）；Rust 侧则把 \code{.rc}、\code{.ico}、\code{.res} 全部复制到 \code{\%TEMP\%\textbackslash winshell-installer-res} 再编译。
+  \item \warn{资源编译器要能找到资源文件}。主程序构建时工作目录就是 \file{source}，\code{windres} 接收 \code{assets/app.rc} 与 \code{assets/daemon.rc} 的相对路径；Rust 侧仍把 \code{.rc}、\code{.ico}、\code{.res} 复制到 \code{\%TEMP\%\textbackslash winshell-installer-res} 后再调用 Windows SDK 的 \code{rc.exe}，避免非 ASCII 路径问题。
   \item \warn{.rc 里的反斜杠要写两个}。写成 \code{"assets\textbackslash icon.ico"} 会被资源编译器当成 C 转义，\code{\textbackslash t}、\code{\textbackslash n} 直接吃掉字符，实际路径变成 \code{Localemp} 之类，报错信息还极具误导性。
   \item \warn{资源 id 必须是数字}。写成 \code{APPICON ICON ...} 虽然能编进去，但资源管理器“详细信息”页读不到版本块；统一用 \code{1 ICON} 与 \code{1 VERSIONINFO}。
 \end{enumerate}
@@ -142,7 +159,7 @@ cd installer
 cargo build --release --offline
 \end{shellcode}
 
-依赖（\file{eframe}/\file{egui} 0.29、\file{winreg} 0.56、\file{windows-sys} 0.61）已在本机 cargo 缓存里，因此可以离线构建；首次在别的机器上构建需要去掉 \code{--offline} 让它拉取。\file{build.rs} 在编译期做两件事：把 64×64 RGBA 转成 Rust 常量（\code{include\_bytes!}），以及生成 \code{.rc}、调 \code{rc.exe}、通过 \code{cargo:rustc-link-arg-bins} 把 \code{.res} 塞给链接器。产物 \file{installer/target/release/winshell-installer.exe} 约 4.58 MiB（4,802,048 B），已内嵌主程序与守护进程，可单文件分发。界面的刻度、色板与实测对比度另见《工程手册》第 6 章。
+安装程序仍是 Rust + egui，目标为 Rust stable MSVC，因此需要 Visual Studio Build Tools 与 Windows SDK 提供链接器和 \code{rc.exe}；离线工具包保留它们只为此。依赖（\file{eframe}/\file{egui} 0.29、\file{winreg} 0.56、\file{windows-sys} 0.61）已在本机 cargo 缓存里，因此可以离线构建；首次在别的机器上构建需要去掉 \code{--offline} 让它拉取。\file{build.rs} 在编译期做两件事：把 64×64 RGBA 转成 Rust 常量（\code{include\_bytes!}），以及生成 \code{.rc}、调 \code{rc.exe}、通过 \code{cargo:rustc-link-arg-bins} 把 \code{.res} 塞给链接器。它同时用 \code{include\_bytes!} 内嵌 \file{source/build/winshell.exe} 与 \file{source/build/winshelld.exe}，所以必须先完成 GCC 的 C 构建再编安装器。产物 \file{installer/target/release/winshell-installer.exe} 打包为 \file{build/winshell-1.1.0-setup.exe}，可单文件分发。界面的刻度、色板与实测对比度另见《工程手册》第 6 章。
 
 \section{构建配置矩阵}
 
@@ -153,14 +170,14 @@ cargo build --release --offline
 \toprule
 \textbf{配置} & \textbf{选项} & \textbf{产物目录} & \textbf{用途} \\
 \midrule
-\code{release} & \code{/O2 /GL /GS /guard:cf} + LTCG & \file{build} & 发布；全量回归与性能测试都跑这一份 \\
-\code{debug} & \code{/Od /MDd /Zi /RTC1} & \file{build/debug-x64} & 单步调试、看变量；RTC 能抓未初始化读取 \\
-\code{asan} & \code{/fsanitize=address}（x86） & \file{build/asan-x86} & 与自建检测器交叉验证；需要旁边的 ASan 运行库 DLL \\
+\code{release} & \code{-O3 -flto -fstack-protector-strong -fstack-clash-protection} & \file{build} & 发布；全量回归与性能测试都跑这一份 \\
+\code{debug} & \code{-O0 -g3 -fno-omit-frame-pointer} & \file{build/debug-x64} & 单步调试、看变量 \\
+\code{analyze} & \code{-fanalyzer}（x64） & \file{build/analyze-x64} & GCC 路径敏感静态分析构建，输出分析告警 \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-ASan 走 32 位不是偏好而是现实：本机 MSVC 只带了 \code{i386} 的 ASan 运行库，x64 目标链接会失败。32 位下地址空间只有 4 GB，因此 ASan 只用于跑功能回归，不用于大文件压力测试。
+WinLibs GCC 的发行包不包含 \file{libasan} 等 sanitizer 运行库，因此第三种配置使用编译器自带的 \code{-fanalyzer} 做静态分析，而不是无法链接的 \code{-fsanitize=address}。
 
 \section{常见构建故障}
 
@@ -171,15 +188,28 @@ ASan 走 32 位不是偏好而是现实：本机 MSVC 只带了 \code{i386} 的 
 \toprule
 \textbf{现象} & \textbf{原因与处置} \\
 \midrule
-\code{vswhere not found} & 没装 Visual Studio 或只装了 Build Tools 且路径不同；改 \file{build.ps1} 顶部的 \code{\$vswhere} 常量 \\
-\code{MSVC x64 toolset not installed} & VS 安装时没勾“使用 C++ 的桌面开发”；用 VS Installer 补装 \\
-\code{rc.exe not found} & 缺 Windows SDK；装 SDK 或设置 \code{WindowsSdkBinPath} 环境变量 \\
-\code{could not open ... .ico}（路径被截断） & 触发了非 ASCII 路径问题；确认是从仓库根目录调用脚本，或按 4.6 节复制到 \code{\%TEMP\%} \\
-链接时报 \code{unresolved external symbol __asan\_*} & 用 x64 编 asan；改 \code{-Arch x86} 或直接用 \code{-Config asan} 让它自动切换 \\
-exe 双击闪退（asan 构建） & 缺少 \file{clang_rt.asan_dynamic-i386.dll}；从 MSVC 目录复制到 exe 旁边 \\
+\code{GCC 16+ for x86\_64-w64-mingw32 is required} & 没装离线工具包或 PATH 中没有 MinGW-w64 GCC；运行 \file{source/toolchains/install-toolchains.ps1}，或把 GCC 的 \file{bin} 目录加入 PATH \\
+\code{Expected x86\_64-w64-mingw32 GCC} & PATH 里排在前面的 GCC 不是 MinGW-w64（例如 MSYS/Cygwin 的 \file{gcc.exe}）；调整 PATH 顺序或直接用离线工具包 \\
+\code{GCC 16 or newer is required} & GCC 版本低于 16，无法按 \code{-std=c23} 编译；安装离线工具包里的 WinLibs GCC 16.2 \\
+\code{windres was not found} & GCC 目录下缺少 \file{windres.exe}，或 PATH 指向了不完整的工具链；重新解压离线 GCC 归档 \\
+链接时报 \code{undefined reference to ...} & 确认链接阶段带上了 \file{-ladvapi32 -lbcrypt -luser32 -lshell32 -lole32 -lversion}，且工作目录是 \file{source} \\
+\code{-fanalyzer} 报出大量路径告警 & 这是 analyze 配置的正常输出；看具体文件与行号，不影响 release/debug 构建 \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-% ================================================================ 第 5 章
+\section{离线工具链包}\label{sec:offline}
 
+\file{source/toolchains} 同时包含准备脚本、安装脚本与 \file{offline-toolchains} 介质目录。离线包范围是 PowerShell 7 x64、WinLibs GCC 16.2 / MinGW-w64 14 / UCRT（含 7-Zip 解压器）、Visual Studio Build Tools + Windows SDK 离线布局（仅 Rust MSVC 安装器需要）以及 Rust stable MSVC portable 归档；不包含 Lean，也不会下载或改动 TeX。完整性由 \file{manifest.json} 中的 SHA-256 清单校验。
+
+在联网准备机上运行 \file{prepare-offline-toolchains.ps1}，在目标机上先检查再安装：
+
+\begin{shellcode}
+pwsh -NoProfile -File .\source\toolchains\prepare-offline-toolchains.ps1
+powershell.exe -NoProfile -File .\source\toolchains\install-toolchains.ps1 -CheckOnly
+powershell.exe -NoProfile -File .\source\toolchains\install-toolchains.ps1
+\end{shellcode}
+
+安装脚本会把 GCC 解压到 \wpath{\%LOCALAPPDATA\%\textbackslash WinShell\textbackslash toolchains\textbackslash gcc\textbackslash mingw64} 并把其 \file{bin} 加入当前用户 PATH；之后新开的终端即可直接用 \code{gcc} 与 \code{windres}，\file{build.ps1} 即使没有刷新 PATH 也会回退到这个目录。
+
+% ================================================================ 第 5 章

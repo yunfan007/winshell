@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "elevate.h"
+#include "ws.h"
 
 #define EL_ADMIN_SID_STRING L"S-1-5-32-544"
 #define EL_MAX_SESSIONS 32
@@ -51,9 +52,9 @@ static int audit_append(const char *user, const char *sid, DWORD client_pid,
     DWORD n = GetEnvironmentVariableW(L"ProgramData", path, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return -1;
     if (wcslen(path) + 32 >= MAX_PATH) return -1;
-    wcscat_s(path, MAX_PATH, L"\\WinShell");
+    ws_wcscat(path, MAX_PATH, L"\\WinShell");
     CreateDirectoryW(path, NULL); /* already exists in practice */
-    wcscat_s(path, MAX_PATH, L"\\audit.log");
+    ws_wcscat(path, MAX_PATH, L"\\audit.log");
 
     HANDLE f = CreateFileW(path, FILE_APPEND_DATA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
@@ -88,7 +89,7 @@ static int allow_list_contains(const char *user, const char *sid) {
     DWORD n = GetEnvironmentVariableW(L"ProgramData", dir, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return 0;
     if (wcslen(dir) + 40 >= MAX_PATH) return 0;
-    wcscat_s(dir, MAX_PATH, L"\\WinShell\\sudoers.txt");
+    ws_wcscat(dir, MAX_PATH, L"\\WinShell\\sudoers.txt");
 
     HANDLE f = CreateFileW(dir, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -109,8 +110,8 @@ static int allow_list_contains(const char *user, const char *sid) {
                                end[-1] == '\r' || end[-1] == '\n'))
                 *--end = 0;
             if (*p && *p != '#') {
-                if ((user && *user && _stricmp(p, user) == 0) ||
-                    (sid && *sid && _stricmp(p, sid) == 0))
+                if ((user && *user && ws_ascii_strcasecmp(p, user) == 0) ||
+                    (sid && *sid && ws_ascii_strcasecmp(p, sid) == 0))
                     ok = 1;
             }
             line = eol ? eol + 1 : NULL;
@@ -200,8 +201,8 @@ static int session_add(uint8_t token_out[WS_EL_TOKEN_BYTES], DWORD pid,
     s->owner_pid = pid;
     /* ttl 0 means "until revoked" (su); the slot stays in use */
     s->expires_at = ttl_seconds ? now + (ULONGLONG)ttl_seconds * 1000ull : 0;
-    strncpy_s(s->user, sizeof(s->user), user ? user : "", _TRUNCATE);
-    strncpy_s(s->sid, sizeof(s->sid), sid ? sid : "", _TRUNCATE);
+    ws_strcpy_trunc(s->user, sizeof(s->user), user ? user : "");
+    ws_strcpy_trunc(s->sid, sizeof(s->sid), sid ? sid : "");
     s->used = 1;
     memcpy(token_out, s->token, WS_EL_TOKEN_BYTES);
     ReleaseSRWLockExclusive(&g_session_lock);
@@ -219,7 +220,7 @@ static int session_take(const uint8_t token[WS_EL_TOKEN_BYTES], DWORD pid,
         if (!s->used || (s->expires_at && s->expires_at <= now)) continue;
         if (s->owner_pid != pid) continue;
         if (!constant_time_equal(s->token, token, WS_EL_TOKEN_BYTES)) continue;
-        if (user_out && user_capacity) strncpy_s(user_out, user_capacity, s->user, _TRUNCATE);
+        if (user_out && user_capacity) ws_strcpy_trunc(user_out, user_capacity, s->user);
         ok = 1;
         break;
     }
@@ -473,7 +474,7 @@ static int spawn_captured(const char *command_line, int *exit_code,
     wchar_t dir[MAX_PATH];
     wchar_t image[MAX_PATH];
     if (daemon_directory(dir, MAX_PATH) != 0) return WS_EL_ERR_SPAWN;
-    if (swprintf_s(image, MAX_PATH, L"%s\\winshell.exe", dir) < 0) return WS_EL_ERR_SPAWN;
+    if (ws_swprintf(image, MAX_PATH, L"%ls\\winshell.exe", dir) < 0) return WS_EL_ERR_SPAWN;
     if (GetFileAttributesW(image) == INVALID_FILE_ATTRIBUTES) {
         log_line(L"daemon: winshell.exe not found next to the daemon");
         return WS_EL_ERR_SPAWN;
@@ -484,7 +485,7 @@ static int spawn_captured(const char *command_line, int *exit_code,
     char image_utf8[MAX_PATH * 4];
     if (utf8_from_wide(image, image_utf8, sizeof(image_utf8)) != 0) return WS_EL_ERR_SPAWN;
     if (append_quoted(command, sizeof(command), image_utf8) != 0) return WS_EL_ERR_LIMIT;
-    if (strcat_s(command, sizeof(command), " -c ") != 0) return WS_EL_ERR_LIMIT;
+    if (ws_strcat(command, sizeof(command), " -c ") != 0) return WS_EL_ERR_LIMIT;
     if (append_quoted(command, sizeof(command), command_line) != 0) return WS_EL_ERR_LIMIT;
 
     /* the wide command line is up to 16 KiB; keep it off the thread stack */
@@ -545,7 +546,7 @@ static int spawn_captured(const char *command_line, int *exit_code,
         wchar_t *command_copy = (wchar_t *)HeapAlloc(GetProcessHeap(), 0,
                                                     8192 * sizeof(wchar_t));
         if (command_copy) {
-            wcscpy_s(command_copy, 8192, wide_command);
+            ws_wcscpy(command_copy, 8192, wide_command);
             if (CreateProcessW(image, command_copy, NULL, NULL, TRUE, flags, NULL, dir,
                                &si, &pi))
                 started = 1;
@@ -1184,16 +1185,16 @@ static int test_allow_list(void) {
     /* allow_list_contains reads %ProgramData%, so point ProgramData at TEMP for
        the duration of this check and restore it afterwards */
     wchar_t root[MAX_PATH];
-    wcscpy_s(root, MAX_PATH, temp);
-    wcscat_s(root, MAX_PATH, L"\\winshell-sudoers-test");
+    ws_wcscpy(root, MAX_PATH, temp);
+    ws_wcscat(root, MAX_PATH, L"\\winshell-sudoers-test");
     wchar_t folder[MAX_PATH];
-    wcscpy_s(folder, MAX_PATH, root);
-    wcscat_s(folder, MAX_PATH, L"\\WinShell");
+    ws_wcscpy(folder, MAX_PATH, root);
+    ws_wcscat(folder, MAX_PATH, L"\\WinShell");
     CreateDirectoryW(root, NULL);
     CreateDirectoryW(folder, NULL);
     wchar_t target[MAX_PATH];
-    wcscpy_s(target, MAX_PATH, folder);
-    wcscat_s(target, MAX_PATH, L"\\sudoers.txt");
+    ws_wcscpy(target, MAX_PATH, folder);
+    ws_wcscat(target, MAX_PATH, L"\\sudoers.txt");
 
     const char *text = "# test\n  S-1-5-21-9-9  \ntester\r\n";
     HANDLE f = CreateFileW(target, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
@@ -1253,7 +1254,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--pipe") == 0 && i + 1 < argc) {
             wchar_t suffix[200];
             if (wide_from_utf8(argv[++i], suffix, 200) != 0) return 2;
-            swprintf_s(g_pipe_name, 256, L"\\\\.\\pipe\\%s", suffix);
+            ws_swprintf(g_pipe_name, 256, L"\\\\.\\pipe\\%ls", suffix);
         } else {
             fprintf(stderr, "usage: winshelld [--foreground] [--dev] [--once] "
                             "[--pipe NAME] [--selftest]\n");
@@ -1268,8 +1269,8 @@ int main(int argc, char **argv) {
     g_daemon_start = GetTickCount64();
 
     wchar_t mutex_name[300];
-    wcscpy_s(mutex_name, 300, g_pipe_name + 9); /* drop the \\.\pipe\ prefix */
-    wcscat_s(mutex_name, 300, L"-mutex");
+    ws_wcscpy(mutex_name, 300, g_pipe_name + 9); /* drop the \\.\pipe\ prefix */
+    ws_wcscat(mutex_name, 300, L"-mutex");
     HANDLE mutex = CreateMutexW(NULL, TRUE, mutex_name);
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         fprintf(stderr, "winshelld: another instance already serves this pipe\n");
@@ -1318,4 +1319,3 @@ int main(int argc, char **argv) {
     if (mutex) CloseHandle(mutex);
     return 0;
 }
-

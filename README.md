@@ -8,7 +8,7 @@
 <p align="center">
 <a href="https://github.com/yunfan007/winshell/releases/latest"><img src="https://img.shields.io/github/v/release/yunfan007/winshell?style=flat-square&color=2ea3a3" alt="release"></a>
 <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?style=flat-square" alt="platform">
-<img src="https://img.shields.io/badge/language-C11-555?style=flat-square" alt="C11">
+<img src="https://img.shields.io/badge/language-C23%20%2B%20GCC-555?style=flat-square" alt="C23 + GCC">
 <img src="https://img.shields.io/badge/installer-Rust%20%2B%20egui-dea584?style=flat-square" alt="Rust">
 <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-DOCA%201.0-4c9?style=flat-square" alt="license"></a>
 </p>
@@ -32,7 +32,7 @@ WinShell 走第三条路：**原生 Win32 进程，自己实现 shell 的解析�
 
 ## 30 秒上手
 
-1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.0.0-setup.exe`，双击安装；
+1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.1.0-setup.exe`，双击安装；
 2. 打开一个新终端，输入 `winshell`；
 3. 试试这些：
 
@@ -80,7 +80,35 @@ man sed
 
 ## 从源码构建
 
-需要 **Visual Studio 2022**（MSVC x64）、**PowerShell 7**；构建安装器还需要 **Rust** 工具链；编译说明书需要 **XeLaTeX**（ctex）。
+需要 **PowerShell 7** 与项目离线工具包提供的 **GCC 16.2 / MinGW-w64 14 / UCRT**；源码按 **C23** 编译。安装器仍使用 **Rust stable MSVC**，因此离线包保留 MSVC 与 Windows SDK 作为 Rust 的 Windows linker/SDK。Lean 证明需另行安装 elan 管理器和 `source/proof/lean-toolchain` 指定的版本；当前离线工具包不包含 Lean。编译说明书需要 **XeLaTeX**（ctex）；你已有的 TeX 不会被脚本下载或改动。
+
+构建脚本默认使用 GCC/MinGW-w64 构建主程序和守护进程：
+
+```powershell
+pwsh -NoProfile -File .\source\build.ps1
+```
+
+发布构建使用 GCC C23 与 LTO、函数/数据段回收、栈保护与栈冲突探测、高熵 ASLR 和通用 x86-64 调优；debug 与 analyze 配置保留独立参数。GCC 会优先从 PATH 查找，找不到时回退到离线工具包的安装目录。MSVC C 后端已移除。
+
+离线工具链分两步制作和安装。先在联网的准备机运行收集脚本：它会先递归盘点整个 F 盘的现有工具链和安装介质，能复用则优先复用；缺少时保存 PowerShell x64 portable ZIP、创建包含 MSVC/Windows SDK 的 Visual Studio 官方离线布局，并将 Rust stable MSVC 编译器及 Cargo 打成 portable 归档。VS 离线布局可能需要数 GB 空间和较长下载时间；脚本只在项目目录生成介质，不安装到准备机：
+
+```powershell
+pwsh -NoProfile -File .\source\toolchains\prepare-offline-toolchains.ps1
+```
+
+准备好后，将整个 `source\toolchains` 目录复制到目标电脑；安装脚本与 `offline-toolchains` 介质目录位于同一位置。目标电脑可先用系统自带的 Windows PowerShell 检查介质，再以管理员身份执行离线安装（PowerShell ZIP 会安装到当前用户目录，Visual Studio Build Tools 需要管理员权限）。整个目标机安装脚本不访问网络：
+
+```powershell
+powershell.exe -NoProfile -File .\source\toolchains\install-toolchains.ps1 -CheckOnly
+```
+
+安装并验证本地介质中的 PowerShell、GCC/MinGW-w64、MSVC/SDK 和 Rust 工具链：
+
+```powershell
+powershell.exe -NoProfile -File .\source\toolchains\install-toolchains.ps1
+```
+
+可用 `-BuildAfterInstall` 在目标电脑上继续编译 C 主程序、守护进程与 Rust 安装器。离线介质缺少任何一个组件或校验值不符时，安装器会停止并指出缺失项。
 
 最省事的是交互式构建中心：方向键移动，空格勾选，回车开跑。
 
@@ -89,13 +117,23 @@ cd source
 pwsh -NoProfile -File .\build-menu.ps1
 ```
 
-它可以在一次会话里选择“主程序 / 安装包 / 说明书 / Lean 证明”，也可以按 `A` 全选；`C` 切换 release、debug、asan。自动化构建则用：
+它可以在一次会话里选择“主程序 / 安装包 / 说明书 / Lean 证明”，也可以按 `A` 全选；`C` 切换 release、debug、analyze。自动化构建则用：
 
 ```powershell
 cd source
 pwsh -NoProfile -File .\build-menu.ps1 -All
 pwsh -NoProfile -File .\build-menu.ps1 -Only shell,installer
 ```
+
+要跑一遍可重复的基础质量检查（构建主程序后验证内置手册与守护进程自检）：
+
+```powershell
+pwsh -NoProfile -File .\scripts\verify.ps1
+# 已有当前构建产物时可跳过重编；需要验证形式化证明时加 -Proof
+pwsh -NoProfile -File .\scripts\verify.ps1 -NoBuild -Proof
+```
+
+检查失败会返回非零退出码，适合接入本地脚本或 CI。`-Proof` 会执行 `lake build`，因此需要已安装对应 Lean 工具链。
 
 也可以直接调用底层脚本：
 
@@ -115,7 +153,7 @@ xelatex -interaction=nonstopmode winshell-manual.tex
 xelatex -interaction=nonstopmode winshell-manual.tex
 ```
 
-构建脚本自动定位 `vcvars64.bat`、编译 `assets\*.rc`（图标与版本资源）并链接。**先编 C，再编安装器**：安装器用 `include_bytes!` 把两个 exe 编进自己，顺序反了就会打出旧程序。
+构建脚本使用 GCC C23 与 `windres` 编译/链接 `assets\*.rc`（图标与版本资源）。**先编 C，再编安装器**：安装器用 `include_bytes!` 把两个 exe 编进自己，顺序反了就会打出旧程序。
 
 ## 目录
 
@@ -127,7 +165,8 @@ source/         源码、LaTeX、Lean 证明、构建脚本
   include/      公共头文件
   installer/    Rust + egui 安装向导
   assets/       图标、资源脚本
-  scripts/      图标生成
+  scripts/      图标生成与基础回归验证
+  toolchains/   GCC/MSVC/Rust 离线工具链包及准备/安装脚本
   tex/manual/   说明书的 LaTeX 源码
   build.ps1     主构建脚本
   build-menu.ps1 交互式构建中心
@@ -140,6 +179,7 @@ build/          最新安装包与 PDF
 - `sudo` / `su` 通过本机命名管道把命令交给 `SYSTEM` 守护进程，管道有 DACL，只接受同机、同会话、已认证的客户端；
 - 密码只在栈上短暂存在，读完立即 `SecureZeroMemory`，不写入环境、日志或命令行；
 - 守护进程只允许管理员组或 `sudoers.txt` 中的账户，认证失败 5 次锁定 60 秒，每次请求写审计日志。
+- SYSTEM 守护进程只从 Program Files 下的专用目录启动；安装器收紧程序目录与 `%ProgramData%\WinShell` 的 ACL，普通 Users 只有读取/执行权限，管理员与 SYSTEM 保有完全控制。安装目录不在 Program Files 下时会拒绝安装。
 
 ## 已知边界
 
@@ -163,4 +203,4 @@ build/          最新安装包与 PDF
 
 ---
 
-<p align="center"><sub>Built with C11, Win32, Rust and XeLaTeX. No MSYS, no VM.</sub></p>
+<p align="center"><sub>Built with C23/GCC, Win32, Rust and XeLaTeX. No MSYS runtime, no VM.</sub></p>

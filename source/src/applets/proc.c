@@ -79,11 +79,17 @@ int applet_ps(int argc, char **argv) {
             case 'x':
             case 'u': break; /* every process is listed anyway */
             case 'p':
-                if (p[1]) want = (int)strtol(p + 1, NULL, 10);
-                else if (i + 1 < argc) want = (int)strtol(argv[++i], NULL, 10);
-                else {
-                    errf("ps: option requires an argument -- 'p'\n");
-                    return 1;
+                {
+                    const char *text = p[1] ? p + 1 : (i + 1 < argc ? argv[++i] : NULL);
+                    char *end = NULL;
+                    errno = 0;
+                    long parsed = text ? strtol(text, &end, 10) : 0;
+                    if (!text || errno == ERANGE || end == text || *end || parsed <= 0 ||
+                        (unsigned long)parsed > 0xFFFFFFFFUL) {
+                        errf("ps: invalid process id -- '%s'\n", text ? text : "");
+                        return 1;
+                    }
+                    want = (int)parsed;
                 }
                 p += strlen(p) - 1;
                 break;
@@ -162,7 +168,6 @@ static int kill_job_pid(DWORD pid, int sig) {
                 j->status = 128 + sig;
                 return 1;
             }
-#pragma warning(suppress : 6258)
             if (TerminateThread(j->proc, (UINT)(128 + sig))) {
                 j->done = 1;
                 j->status = 128 + sig;
@@ -233,8 +238,10 @@ int applet_kill(int argc, char **argv) {
     int status = 0;
     for (; i < argc; i++) {
         char *endp = NULL;
+        errno = 0;
         long pid = strtol(argv[i], &endp, 10);
-        if (endp && *endp) {
+        if (errno == ERANGE || endp == argv[i] || (endp && *endp) || pid <= 0 ||
+            (unsigned long)pid > 0xFFFFFFFFUL) {
             errf("kill: %s: arguments must be process or job IDs\n", argv[i]);
             status = 1;
             continue;
@@ -284,29 +291,38 @@ int applet_sleep(int argc, char **argv) {
         const char *s = argv[i];
         char *endp = NULL;
         double v = strtod(s, &endp);
-        if (endp == s) {
+        if (endp == s || !(v >= 0.0)) {
             errf("sleep: invalid time interval '%s'\n", s);
             return 1;
         }
         double mul = 1;
-        if (*endp == 's') mul = 1;
-        else if (*endp == 'm') mul = 60;
-        else if (*endp == 'h') mul = 3600;
-        else if (*endp == 'd') mul = 86400;
+        if (*endp == 's' && endp[1] == '\0') mul = 1;
+        else if (*endp == 'm' && endp[1] == '\0') mul = 60;
+        else if (*endp == 'h' && endp[1] == '\0') mul = 3600;
+        else if (*endp == 'd' && endp[1] == '\0') mul = 86400;
         else if (*endp) {
             errf("sleep: invalid time interval '%s'\n", s);
             return 1;
         }
+        /* Leave headroom for double rounding before converting milliseconds to
+           ULONGLONG; an exact UINT64_MAX boundary is not representable safely. */
+        if (v > 18446744073700000.0 / mul) {
+            errf("sleep: time interval is too large '%s'\n", s);
+            return 1;
+        }
         total += v * mul;
+        if (!(total >= 0.0) || total > 18446744073700000.0) {
+            errf("sleep: total time interval is too large\n");
+            return 1;
+        }
     }
-    if (total < 0) return 0;
-    DWORD ms = (DWORD)(total * 1000.0);
+    ULONGLONG ms = (ULONGLONG)(total * 1000.0);
     /* Slice the wait and watch the job's cancel flag: `kill $!` on a sleeping
        background job must let the thread return through its normal cleanup
        instead of being terminated inside the heap. */
     while (ms > 0) {
         if (g_shell && g_shell->cancel && *g_shell->cancel) return 130;
-        DWORD slice = ms > 50 ? 50 : ms;
+        DWORD slice = ms > 50 ? 50 : (DWORD)ms;
         Sleep(slice);
         ms -= slice;
     }
@@ -537,21 +553,21 @@ static char *tz_take(void) {
     const char *tz = g_shell ? var_get(&g_shell->vars, "TZ") : NULL;
     if (!tz || !*tz) tz = getenv("TZ");
     if (!tz || !*tz) return NULL;
-    char *saved = NULL;
-    if (_dupenv_s(&saved, NULL, "TZ") != 0) saved = NULL;
-    _putenv_s("TZ", tz);
-    _tzset();
+    const char *current = getenv("TZ");
+    char *saved = current ? xstrdup(current) : NULL;
+    ws_putenv("TZ", tz);
+    ws_tzset();
     return saved;
 }
 
 static void tz_restore(char *saved) {
     if (saved) {
-        _putenv_s("TZ", saved);
-        free(saved);
+        ws_putenv("TZ", saved);
+        xfree(saved);
     } else {
-        _putenv_s("TZ", "");
+        ws_putenv("TZ", "");
     }
-    _tzset();
+    ws_tzset();
 }
 
 /* date 的格式化：MSVC 的 strftime 不认 %s/%N，先用哨兵占位再回填。
@@ -625,8 +641,8 @@ static int date_parse(const char *s, int utc, long long *epoch) {
     }
     time_t now = time(NULL);
     struct tm base;
-    if (utc) gmtime_s(&base, &now);
-    else localtime_s(&base, &now);
+    if (utc) ws_gmtime(&base, &now);
+    else ws_localtime(&base, &now);
     if (strcmp(s, "now") == 0 || strcmp(s, "today") == 0) {
         *epoch = (long long)now;
         return 0;
@@ -786,8 +802,8 @@ int applet_date(int argc, char **argv) {
     }
     time_t t = (time_t)epoch;
     struct tm tmv;
-    if (utc) gmtime_s(&tmv, &t);
-    else localtime_s(&tmv, &t);
+    if (utc) ws_gmtime(&tmv, &t);
+    else ws_localtime(&tmv, &t);
     if (!fmt) fmt = "%a %b %e %H:%M:%S %Z %Y";
     date_format(fmt, &tmv, epoch, iso_colon, utc);
     tz_restore(tz);
@@ -851,7 +867,7 @@ static int cal_month_number(const char *s) {
     if (n == 0) return -1;
     for (int m = 0; m < 12; m++) {
         if (n > strlen(cal_names[m])) continue;
-        if (_strnicmp(s, cal_names[m], n) == 0) return m;
+        if (ws_strncasecmp(s, cal_names[m], n) == 0) return m;
     }
     return -1;
 }
@@ -863,7 +879,7 @@ static int cal_month_number(const char *s) {
 int applet_cal(int argc, char **argv) {
     time_t now = time(NULL);
     struct tm tmv;
-    localtime_s(&tmv, &now);
+    ws_localtime(&tmv, &now);
     int year = tmv.tm_year + 1900;
     int month = tmv.tm_mon;
     int whole_year = 0, three = 0;
@@ -987,7 +1003,7 @@ int applet_uptime(int argc, char **argv) {
     unsigned long long mins = (secs % 3600) / 60;
     time_t now = time(NULL);
     struct tm tmv;
-    localtime_s(&tmv, &now);
+    ws_localtime(&tmv, &now);
     char clock[16];
     strftime(clock, sizeof(clock), "%H:%M:%S", &tmv);
     outf(" %s up ", clock);
@@ -1410,7 +1426,7 @@ int applet_groups(int argc, char **argv) {
         const char *want = argv[1];
         const char *slash = strrchr(want, '\\');
         if (slash) want = slash + 1;
-        if (_stricmp(want, me.user) != 0) {
+        if (ws_strcasecmp(want, me.user) != 0) {
             errf("groups: '%s': no such user\n", argv[1]);
             return 1;
         }

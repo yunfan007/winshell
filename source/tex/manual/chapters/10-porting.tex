@@ -6,7 +6,7 @@
 
 \term{现象}：用文本模式打开文件时，写入的 \code{\textbackslash n} 被 CRT 自动翻成 \code{\textbackslash r\textbackslash n}；\code{wc -l} 数出来的行数偏多，\code{grep} 匹配到的行尾永远带一个看不见的 \code{\textbackslash r}。
 
-\term{根因}：MSVC 的 \code{fopen} 默认文本模式，\code{stdin/stdout} 也是。Linux 上换行就是一个字节，不存在这层翻译。
+\term{根因}：Windows CRT（UCRT，MSVC 与 MinGW-w64 共用）的 \code{fopen} 默认文本模式，\code{stdin/stdout} 也是。Linux 上换行就是一个字节，不存在这层翻译。
 
 \term{做法}：所有文件与标准流一律二进制模式。内部统一用 \code{CreateFileW} 加 \code{ReadFile}/\code{WriteFile}，绕开 CRT 的翻译层；必须用 CRT 流的地方显式 \code{\_setmode(\_fileno(f), \_O\_BINARY)}。\code{dos2unix}/\code{unix2dos} 反过来把 \code{\textbackslash r\textbackslash n} 与 \code{\textbackslash n} 当数据处理，因此它们的行为与 Linux 版本一致。
 

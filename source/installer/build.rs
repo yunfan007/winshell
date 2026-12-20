@@ -75,8 +75,8 @@ fn main() {
     // The VERSIONINFO keywords take plain numbers, which is all we need.
     let rc_text = format!(
         "1 VERSIONINFO\n\
-          FILEVERSION    1,0,0,0\n\
-          PRODUCTVERSION 1,0,0,0\n\
+          FILEVERSION    1,1,0,0\n\
+          PRODUCTVERSION 1,1,0,0\n\
           FILEFLAGSMASK  0x3fL\n\
           FILEFLAGS      0\n\
           FILEOS         0x40004L\n\
@@ -89,11 +89,11 @@ fn main() {
                  BEGIN\n\
                      VALUE \"CompanyName\",      \"WinShell\"\n\
                      VALUE \"FileDescription\",  \"WinShell installer\"\n\
-                     VALUE \"FileVersion\",      \"1.0.0.0\"\n\
+                     VALUE \"FileVersion\",      \"1.1.0.0\"\n\
                      VALUE \"InternalName\",     \"winshell-installer\"\n\
                      VALUE \"OriginalFilename\", \"winshell-installer.exe\"\n\
                      VALUE \"ProductName\",      \"WinShell\"\n\
-                     VALUE \"ProductVersion\",   \"1.0.0.0\"\n\
+                     VALUE \"ProductVersion\",   \"1.1.0.0\"\n\
                      VALUE \"LegalCopyright\",   \"MIT License\"\n\
                  END\n\
              END\n\

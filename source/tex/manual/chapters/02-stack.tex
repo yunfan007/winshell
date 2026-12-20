@@ -9,14 +9,14 @@
 \toprule
 \textbf{层次} & \textbf{技术与版本} & \textbf{用途与理由} \\
 \midrule
-实现语言 & C11（MSVC 19.44.35229） & 直接映射 Win32 句柄与错误码；无 GC、无隐藏分配，便于逐字节控制内存；产物小、启动快 \\
+实现语言 & C23（GCC 16.2.0 / MinGW-w64 14 / UCRT） & 直接映射 Win32 句柄与错误码；无 GC、无隐藏分配，便于逐字节控制内存；产物小、启动快 \\
 系统接口 & Win32 API（UNICODE 构建） & 控制台、管道、文件、进程、令牌、CNG、计划任务的原生入口 \\
 字符串模型 & 内部 UTF-8 / 边界 UTF-16 & 内部处理简单（字节流、可直接切片），只在调用 \code{*W} 函数时转宽字符 \\
 正则 & 自研 POSIX ERE 引擎 & 不引入 PCRE；支持分组、反向引用、字符类、区间量词，供 \code{grep}/\code{sed}/\code{expr} 共用 \\
 摘要算法 & Windows CNG（\file{bcrypt.lib}） & MD5/SHA-1/SHA-256/SHA-512 走系统实现，与 coreutils 逐字节一致，无需自带算法代码 \\
 内存管理 & 自建分配器 + ARC 运行时 & 记账、毒化、守卫页三档检测；引用计数句柄防 UAF \\
-安装程序 & Rust 1.98.1 + eframe/egui 0.29 & 跨平台声明式 UI，单文件 4.58 MiB；\file{winreg} 与 \file{windows-sys} 直接操作注册表、令牌、计划任务 \\
-构建脚本 & PowerShell 7.6.4 & 定位 vswhere、导入 vcvars 环境、调 \code{cl.exe} 与 \code{rc.exe} \\
+安装程序 & Rust 1.98.1 + eframe/egui 0.29 & 跨平台声明式 UI，单文件 4.91 MiB；\file{winreg} 与 \file{windows-sys} 直接操作注册表、令牌、计划任务 \\
+构建脚本 & PowerShell 7.6.4 & 定位 WinLibs GCC 16.2 与 windres，调 \code{gcc.exe}、\code{windres.exe}，链接期启用 LTO \\
 测试脚本 & PowerShell + Python 3.13 & 功能用例、内存矩阵；差分测试用 Python 驱动两个 shell 并比对 \\
 文档排版 & XeLaTeX + ctex & 中文排版与代码高亮（即本文档） \\
 \bottomrule
@@ -89,7 +89,7 @@ C 的代价是内存安全要自己负责。这个代价在本项目里是用工
   \item \textbf{不用 getopt}：各命令的选项解析是十几行的显式循环，比引一个库更容易对齐 GNU 的“选项可合并、可后置”细节。
 \end{itemize}
 
-结果是 release 构建只有一个约 0.71 MiB 的 exe，链接 \file{advapi32}、\file{bcrypt}、\file{user32}、\file{shell32}、\file{ole32}、\file{version} 六个系统库，运行时只需要 VC++ 运行库（\file{vcruntime140.dll}，现代 Windows 上通常已存在）。
+结果是 release 构建只有一个约 0.94 MiB 的 exe，链接 \file{advapi32}、\file{bcrypt}、\file{user32}、\file{shell32}、\file{ole32}、\file{version} 六个系统库；libgcc 静态链接，运行时只依赖 Windows 自带的 UCRT（\file{ucrtbase.dll}），不需要 VC++ 运行库。
 
 \section{工具链清单}
 
@@ -100,8 +100,8 @@ C 的代价是内存安全要自己负责。这个代价在本项目里是用工
 \toprule
 \textbf{工具} & \textbf{本机版本} & \textbf{是否必需} & \textbf{用途} \\
 \midrule
-Visual Studio 2022（C++ 桌面开发） & MSVC 19.44.35229 & 必需 & 编译器 \code{cl.exe}、链接器、C 运行库 \\
-Windows SDK & 随 VS 安装 & 必需 & \code{rc.exe}（资源编译）、系统头与库 \\
+WinLibs GCC / MinGW-w64 & 16.2.0 / UCRT 14 & 必需 & C23 编译器 \code{gcc.exe}、资源编译器 \code{windres.exe}、静态 libgcc \\
+Visual Studio Build Tools + Windows SDK & 2022（VC 工具 + SDK） & 仅安装程序 & 作为 Rust stable MSVC 的链接器与 \code{rc.exe}，不参与 C 代码编译 \\
 PowerShell & 7.6.4 & 必需 & 运行 \file{build.ps1} 与发布脚本 \\
 Rust 工具链 & cargo 1.98.1 & 仅安装程序 & 构建 \file{winshell-installer.exe} \\
 Python & 3.13.16 & 仅开发期 & 图标生成与开发期差分脚本，不随发行包 \\

@@ -162,13 +162,13 @@ void *ws_malloc(size_t n, const char *file, int line) {
     if (n == 0) n = 1;
     /* mhdr 加在载荷前面；n 接近 SIZE_MAX 时 sizeof(mhdr)+n 会回绕成一个小值，
        随后 memset/memcpy 按原始 n 写就会踩穿整个堆。这里提前拒绝。 */
-    if (n > (size_t)-1 - sizeof(mhdr)) {
+    if (WS_UNLIKELY(n > (size_t)-1 - sizeof(mhdr))) {
         fputs("winshell: allocation size overflow\n", stderr);
         ExitProcess(127);
     }
     if (mem_mode() >= 3) return page_alloc(n, file, line);
     mhdr *h = (mhdr *)malloc(sizeof(mhdr) + n);
-    if (!h) {
+    if (WS_UNLIKELY(!h)) {
         fputs("winshell: out of memory\n", stderr);
         ExitProcess(127);
     }
@@ -184,8 +184,11 @@ void *ws_malloc(size_t n, const char *file, int line) {
  * abort，而不是回绕成一个小值后分配不足。
  */
 void *ws_calloc(size_t n, size_t sz, const char *file, int line) {
+    if (sz != 0 && n > (size_t)-1 / sz) {
+        fputs("winshell: allocation size overflow\n", stderr);
+        ExitProcess(127);
+    }
     size_t total = n * sz;
-    if (sz && total / sz != n) total = (size_t)-1;
     void *p = ws_malloc(total, file, line);
     memset(p, 0, total);
     return p;
@@ -202,7 +205,7 @@ void *ws_realloc(void *p, size_t n, const char *file, int line) {
         ExitProcess(127);
     }
     if (n == 0) n = 1;
-    if (n > (size_t)-1 - sizeof(mhdr)) {
+    if (WS_UNLIKELY(n > (size_t)-1 - sizeof(mhdr))) {
         fputs("winshell: allocation size overflow\n", stderr);
         ExitProcess(127);
     }
@@ -333,13 +336,10 @@ void ws_mem_quarantine_release(void) {
     if (!q) return;
     /* every entry below was fully written by quar_add; the analyzer's malloc
        taint model cannot see through the realloc in that helper */
-#pragma warning(push)
-#pragma warning(disable : 6001)
     for (size_t i = 0; i < n; i++) {
         if (q[i].pages) VirtualFree(q[i].ptr, 0, MEM_RELEASE);
         else free(q[i].ptr);
     }
-#pragma warning(pop)
     free(q);
 }
 
@@ -505,8 +505,12 @@ char *xstrndup(const char *s, size_t n) {
     return p;
 }
 
-int ws_strcasecmp(const char *a, const char *b) { return _stricmp(a, b); }
-int ws_strncasecmp(const char *a, const char *b, size_t n) { return _strnicmp(a, b, n); }
+int ws_strcasecmp(const char *a, const char *b) {
+    return strcasecmp(a, b);
+}
+int ws_strncasecmp(const char *a, const char *b, size_t n) {
+    return strncasecmp(a, b, n);
+}
 /* 判断后缀，大小写敏感；suffix 为空视为真。不做路径语义处理。
  */
 int ws_ends_with(const char *s, const char *suffix) {
@@ -731,7 +735,7 @@ char *path_norm(const char *path) {
     strvec parts;
     sv_init(&parts);
     char *save = NULL;
-    char *tok = strtok_s(in + prefix_len, "/", &save);
+    char *tok = ws_strtok(in + prefix_len, "/", &save);
     while (tok) {
         if (strcmp(tok, ".") == 0) {
             /* skip */
@@ -743,7 +747,7 @@ char *path_norm(const char *path) {
         } else {
             sv_push(&parts, tok);
         }
-        tok = strtok_s(NULL, "/", &save);
+        tok = ws_strtok(NULL, "/", &save);
     }
     strbuf b;
     sb_init(&b);
@@ -825,14 +829,14 @@ int ws_chdir(const char *path) {
 
 /* ===================================================================== io */
 
-__declspec(thread) ioset *ws_io = NULL;
+WS_THREAD_LOCAL ioset *ws_io = NULL;
 
 /* Windows has no SIGPIPE. When the reader of a pipe exits, the next write fails
    with ERROR_BROKEN_PIPE and that failed write is the *only* notification — a
    producer like `yes` would spin forever, because it never looks at the result.
    So every failed write is classified here and remembered per thread; producers
    poll ws_pipe_broken() and stop, which is what SIGPIPE would have done. */
-static __declspec(thread) int t_pipe_broken;
+static WS_THREAD_LOCAL int t_pipe_broken;
 static volatile LONG g_interrupted;
 
 static int is_pipe_gone(DWORD err) {
@@ -1664,7 +1668,7 @@ long long filetime_to_unix(FILETIME ft) {
  */
 void fmt_time(time_t t, const char *fmt, strbuf *sb) {
     struct tm tmv;
-    if (localtime_s(&tmv, &t) != 0) {
+    if (ws_localtime(&tmv, &t) != 0) {
         sb_adds(sb, "?");
         return;
     }
@@ -1672,5 +1676,3 @@ void fmt_time(time_t t, const char *fmt, strbuf *sb) {
     size_t n = strftime(buf, sizeof(buf), fmt, &tmv);
     if (n) sb_add(sb, buf, n);
 }
-
-

@@ -1323,7 +1323,7 @@ static void compgen_path(strvec *out, const char *prefix) {
     if (!path) return;
     char *copy = xstrdup(path);
     char *save = NULL;
-    for (char *dir = strtok_s(copy, ";", &save); dir; dir = strtok_s(NULL, ";", &save)) {
+    for (char *dir = ws_strtok(copy, ";", &save); dir; dir = ws_strtok(NULL, ";", &save)) {
         if (!*dir) continue;
         char pat[MAX_PATH * 2];
         snprintf(pat, sizeof(pat), "%s\\%s*", dir, prefix);
@@ -1337,9 +1337,9 @@ static void compgen_path(strvec *out, const char *prefix) {
             char *name = w_to_u8(fd.cFileName);
             if (!name) continue;
             char *dot = strrchr(name, '.');
-            int is_cmd = dot && (_stricmp(dot, ".exe") == 0 || _stricmp(dot, ".com") == 0 ||
-                                 _stricmp(dot, ".bat") == 0 || _stricmp(dot, ".cmd") == 0 ||
-                                 _stricmp(dot, ".ps1") == 0);
+            int is_cmd = dot && (ws_strcasecmp(dot, ".exe") == 0 || ws_strcasecmp(dot, ".com") == 0 ||
+                                 ws_strcasecmp(dot, ".bat") == 0 || ws_strcasecmp(dot, ".cmd") == 0 ||
+                                 ws_strcasecmp(dot, ".ps1") == 0);
             if (!is_cmd) { /* PATH 里的 DLL/配置/清单不是命令，别混进补全 */
                 xfree(name);
                 continue;
@@ -1394,7 +1394,7 @@ BI(bi_compgen) {
         if (strcmp(a, "-W") == 0 && i + 1 < argc) {
             char *copy = xstrdup(argv[++i]);
             char *save = NULL;
-            for (char *w = strtok_s(copy, " \t", &save); w; w = strtok_s(NULL, " \t", &save))
+            for (char *w = ws_strtok(copy, " \t", &save); w; w = ws_strtok(NULL, " \t", &save))
                 sv_push(&words, w);
             xfree(copy);
             continue;

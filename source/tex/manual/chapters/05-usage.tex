@@ -2,7 +2,7 @@
 
 \section{安装与卸载}
 
-安装程序是一个 4.58 MiB 的图形向导（\file{winshell-installer.exe}），需要管理员权限，因为要写 \code{HKLM} 与 \code{Program Files}。它做四件事：把内嵌的两个 exe 写到安装目录、把该目录加入系统 \code{PATH}、写注册表与 \code{sudoers.txt}、注册并立即启动提权守护进程。
+安装程序是一个 4.91 MiB 的图形向导（\file{winshell-installer.exe}），需要管理员权限，因为要写 \code{HKLM} 与 \code{Program Files}。它做四件事：把内嵌的两个 exe 写到安装目录、把该目录加入系统 \code{PATH}、写注册表与 \code{sudoers.txt}、注册并立即启动提权守护进程。
 
 \begin{enumerate}
   \item 运行 \file{winshell-installer.exe}。第一页是“选择位置”：安装目录默认 \wpath{C:\Program Files\WinShell}，可手输或用“恢复默认”改回；下面列出将要写入的五项（程序文件、系统 \code{PATH}、注册表、sudo 白名单、计划任务），再下面是“当前状态”——点“检查状态”才去读注册表、\code{PATH}、计划任务与守护进程管道，不点就不猜。
@@ -60,7 +60,7 @@ winshell-installer.exe --check
 \code{winshell script.sh [参数...]} & 执行脚本；脚本内 \code{\$1} 起为参数，\code{\$0} 为脚本路径 \\
 \code{winshell -x script.sh} & 同上，但每执行一步打印轨迹（变量展开结果、分派到的命令） \\
 \code{winshell -i} & 强制交互语义（展开 \code{alias}、打印提示符） \\
-\code{winshell --version} & 打印 \code{winshell 1.0.0 (Linux-compatible shell for Windows)} \\
+\code{winshell --version} & 打印 \code{winshell 1.1.0 (Linux-compatible shell for Windows)} \\
 \bottomrule
 \end{tabularx}
 \end{table}

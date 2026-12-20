@@ -10,6 +10,10 @@
 #ifndef WS_H
 #define WS_H
 
+#if defined(__MINGW32__) && !defined(MINGW_HAS_SECURE_API)
+#define MINGW_HAS_SECURE_API 1
+#endif
+
 #include <windows.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -17,12 +21,148 @@
 #include <string.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include <wctype.h>
+#include <time.h>
+#include <stdarg.h>
 #include <errno.h>
+#include <strings.h>
 
 #include "arc.h" /* a HANDLE owner is a counted object, so the header is needed here */
 
+static_assert(sizeof(void *) == 8, "WinShell requires the x86_64 Windows ABI");
+static_assert(sizeof(uint64_t) == 8, "WinShell requires an exact 64-bit integer type");
+
+/* GCC branch hints keep exceptional allocator exits out of the hot path. */
+#define WS_LIKELY(value) __builtin_expect(!!(value), 1)
+#define WS_UNLIKELY(value) __builtin_expect(!!(value), 0)
+
+#define WS_THREAD_LOCAL thread_local
+#if defined(_WIN32)
+static inline int ws_localtime(struct tm *out, const time_t *value) {
+    return localtime_s(out, value) == 0 ? 0 : -1;
+}
+static inline int ws_gmtime(struct tm *out, const time_t *value) {
+    return gmtime_s(out, value) == 0 ? 0 : -1;
+}
+#else
+static inline int ws_localtime(struct tm *out, const time_t *value) {
+    return localtime_r(value, out) ? 0 : -1;
+}
+static inline int ws_gmtime(struct tm *out, const time_t *value) {
+    return gmtime_r(value, out) ? 0 : -1;
+}
+#endif
+static inline void ws_tzset(void) { tzset(); }
+static inline char *ws_strtok(char *text, const char *delimiters, char **context) {
+#if defined(_WIN32) && defined(__MINGW32__)
+    return strtok_s(text, delimiters, context);
+#else
+    return strtok_r(text, delimiters, context);
+#endif
+}
+
+static inline int ws_wcsicmp(const wchar_t *a, const wchar_t *b) {
+    while (*a && *b) {
+        wint_t ca = towlower((wint_t)*a++);
+        wint_t cb = towlower((wint_t)*b++);
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    return *a ? 1 : (*b ? -1 : 0);
+}
+
+static inline int ws_ascii_strcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+static inline int ws_strcpy_trunc(char *dst, size_t capacity, const char *src) {
+    if (!dst || !src || !capacity) return EINVAL;
+    size_t n = strlen(src);
+    if (n >= capacity) n = capacity - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+    return 0;
+}
+
+static inline int ws_wcscpy(wchar_t *dst, size_t capacity, const wchar_t *src) {
+    if (!dst || !src || !capacity) return EINVAL;
+    size_t n = wcslen(src);
+    if (n >= capacity) return ERANGE;
+    wmemcpy(dst, src, n + 1);
+    return 0;
+}
+
+static inline int ws_wcscat(wchar_t *dst, size_t capacity, const wchar_t *src) {
+    if (!dst || !src || !capacity) return EINVAL;
+    size_t used = 0;
+    while (used < capacity && dst[used]) used++;
+    size_t add = wcslen(src);
+    if (used == capacity || add >= capacity - used) return ERANGE;
+    wmemcpy(dst + used, src, add + 1);
+    return 0;
+}
+
+static inline int ws_strcat(char *dst, size_t capacity, const char *src) {
+    if (!dst || !src || !capacity) return EINVAL;
+    size_t used = 0;
+    while (used < capacity && dst[used]) used++;
+    size_t add = strlen(src);
+    if (used == capacity || add >= capacity - used) return ERANGE;
+    memcpy(dst + used, src, add + 1);
+    return 0;
+}
+
+static inline int ws_swprintf(wchar_t *dst, size_t capacity, const wchar_t *format, ...) {
+    if (!dst || !capacity || !format) return -1;
+    va_list args;
+    va_start(args, format);
+    int result = vswprintf(dst, capacity, format, args);
+    va_end(args);
+    if (result < 0) dst[capacity - 1] = L'\0';
+    return result;
+}
+
+static inline int ws_putenv(const char *name, const char *value) {
+    if (!name || !*name || !value) return EINVAL;
+#if defined(__MINGW32__)
+    return _putenv_s(name, value);
+#else
+    size_t name_len = strlen(name), value_len = strlen(value);
+    char *entry = (char *)malloc(name_len + value_len + 2);
+    if (!entry) return ENOMEM;
+    memcpy(entry, name, name_len);
+    entry[name_len] = '=';
+    memcpy(entry + name_len + 1, value, value_len + 1);
+    if (putenv(entry) != 0) {
+        free(entry);
+        return errno ? errno : EINVAL;
+    }
+    /* putenv may retain the caller's buffer for the process lifetime. */
+    return 0;
+#endif
+}
+
+static inline int ws_wputenv(const wchar_t *name, const wchar_t *value) {
+    if (!name || !value) return EINVAL;
+#if defined(__MINGW32__)
+    return _wputenv_s(name, value);
+#else
+    char narrow_name[128], narrow_value[256];
+    if (WideCharToMultiByte(CP_UTF8, 0, name, -1, narrow_name, (int)sizeof(narrow_name), NULL, NULL) == 0 ||
+        WideCharToMultiByte(CP_UTF8, 0, value, -1, narrow_value, (int)sizeof(narrow_value), NULL, NULL) == 0)
+        return EINVAL;
+    return ws_putenv(narrow_name, narrow_value);
+#endif
+}
+
 #ifndef WS_VERSION
-#define WS_VERSION "1.0.0"
+#define WS_VERSION "1.1.0"
 #endif
 
 /* ------------------------------------------------------------------ memory */
@@ -114,7 +254,7 @@ typedef struct ioset {
     outbuf e;
 } ioset;
 
-extern __declspec(thread) ioset *ws_io;
+extern WS_THREAD_LOCAL ioset *ws_io;
 
 void io_init(ioset *io);                 /* wraps current standard handles */
 void io_bind(ioset *io, HANDLE in, HANDLE outh, HANDLE errh);

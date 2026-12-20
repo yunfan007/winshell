@@ -3,6 +3,7 @@
 /installer/target/
 /installer/*.exe
 /proof/.lake/
+/toolchains/offline-toolchains/
 
 # 编辑器与工具
 .vs/

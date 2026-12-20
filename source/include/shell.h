@@ -244,7 +244,7 @@ typedef struct shell {
 /* the process-wide shell instance, so applets can run sub-commands */
 /* per-thread: a background job runs in its own cloned shell, so applets that
    look up the current shell must not see the main thread's pointer */
-extern __declspec(thread) shell *g_shell;
+extern WS_THREAD_LOCAL shell *g_shell;
 
 /* ------------------------------------------------------------ tokenizer */
 typedef enum {
@@ -431,4 +431,3 @@ void job_list(shell *sh);
 int job_wait_id(shell *sh, int id, int *status);
 
 #endif /* SHELL_H */
-

@@ -1401,7 +1401,10 @@ int applet_sed(int argc, char **argv) {
                 status = 2;
                 continue;
             }
-            fs_read_all(h, &all);
+            if (fs_read_all(h, &all) < 0) {
+                errf("sed: can't read %s: %s\n", argv[i], ws_strerror());
+                status = 2;
+            }
             if (h != ws_io->in) fs_close(h);
         }
         int quit = 0;
@@ -1417,7 +1420,13 @@ int applet_sed(int argc, char **argv) {
             }
             strbuf in;
             sb_init(&in);
-            fs_read_all(h, &in);
+            if (fs_read_all(h, &in) < 0) {
+                errf("sed: can't read %s: %s\n", argv[i], ws_strerror());
+                if (h != ws_io->in) fs_close(h);
+                sb_free(&in);
+                status = 2;
+                continue;
+            }
             if (h != ws_io->in) fs_close(h);
             {
                 wchar_t tmpdir[MAX_PATH + 1], tmpfile[MAX_PATH + 1];
@@ -1437,25 +1446,63 @@ int applet_sed(int argc, char **argv) {
                         io_flush(&io);
                         ws_io = saved;
                         io_free(&io);
-                        SetFilePointer(th, 0, NULL, FILE_BEGIN);
+                        if (SetFilePointer(th, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) {
+                            ws_seterr_from_win32(GetLastError());
+                            errf("sed: can't rewind temporary file for %s: %s\n", argv[i],
+                                 ws_strerror());
+                            CloseHandle(th);
+                            DeleteFileW(tmpfile);
+                            status = 2;
+                            sb_free(&in);
+                            continue;
+                        }
                         strbuf res;
                         sb_init(&res);
-                        fs_read_all(th, &res);
+                        int read_ok = fs_read_all(th, &res) == 0;
                         CloseHandle(th);
                         DeleteFileW(tmpfile);
+                        if (!read_ok) {
+                            errf("sed: can't read temporary output for %s: %s\n", argv[i],
+                                 ws_strerror());
+                            sb_free(&res);
+                            status = 2;
+                            sb_free(&in);
+                            continue;
+                        }
                         if (backup) {
                             char *bk = (char *)xmalloc(strlen(argv[i]) + strlen(backup) + 2);
                             sprintf(bk, backup[0] == '.' ? "%s%s" : "%s.%s", argv[i], backup);
                             wchar_t *w1 = path_to_win(argv[i]), *w2 = path_to_win(bk);
-                            if (!CopyFileW(w1, w2, FALSE))
+                            int backup_ok = CopyFileW(w1, w2, FALSE) != 0;
+                            if (!backup_ok) {
+                                ws_seterr_from_win32(GetLastError());
                                 errf("sed: cannot backup %s: %s\n", argv[i], ws_strerror());
+                                status = 2;
+                            }
                             xfree(w1);
                             xfree(w2);
                             xfree(bk);
+                            if (!backup_ok) {
+                                sb_free(&res);
+                                sb_free(&in);
+                                continue;
+                            }
                         }
-                        xwrite_str(argv[i], res.data ? res.data : "", res.len, 0);
+                        if (xwrite_str(argv[i], res.data ? res.data : "", res.len, 0) < 0) {
+                            errf("sed: can't write %s: %s\n", argv[i], ws_strerror());
+                            status = 2;
+                        }
                         sb_free(&res);
+                    } else {
+                        DeleteFileW(tmpfile);
+                        errf("sed: can't create temporary file for %s: %s\n", argv[i],
+                             ws_strerror());
+                        status = 2;
                     }
+                } else {
+                    errf("sed: can't create temporary file for %s: %s\n", argv[i],
+                         ws_strerror());
+                    status = 2;
                 }
             }
             sb_free(&in);
@@ -1464,5 +1511,3 @@ int applet_sed(int argc, char **argv) {
     sed_free(cmds, ncmds);
     return status;
 }
-
-

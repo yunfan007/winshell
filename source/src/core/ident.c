@@ -22,8 +22,8 @@ typedef struct {
     char gname[128];
 } ident_cache;
 
-static __declspec(thread) ident_cache t_ident;
-static __declspec(thread) int t_ident_state; /* 0 unseen, 1 ok, -1 failed */
+static WS_THREAD_LOCAL ident_cache t_ident;
+static WS_THREAD_LOCAL int t_ident_state; /* 0 unseen, 1 ok, -1 failed */
 
 static int sid_rid(PSID sid, unsigned long *rid) {
     if (!sid || !IsValidSid(sid)) return -1;
@@ -45,13 +45,13 @@ static void sid_name(PSID sid, char *name, size_t n, char *dom, size_t dn,
     if (LookupAccountSidW(NULL, sid, wname, &nl, wdom, &dl, &use)) {
         char *u = w_to_u8(wname);
         if (u) {
-            strncpy_s(name, n, u, _TRUNCATE);
+            ws_strcpy_trunc(name, n, u);
             xfree(u);
         }
         if (dom && dn) {
             char *d = w_to_u8(wdom);
             if (d) {
-                strncpy_s(dom, dn, d, _TRUNCATE);
+                ws_strcpy_trunc(dom, dn, d);
                 xfree(d);
             }
         }
@@ -96,7 +96,7 @@ static int ident_load(ident_cache *ic) {
     if (rc == 0) {
         ic->uid = WS_MAP_UID;
         ic->gid = WS_MAP_GID;
-        strncpy_s(ic->gname, sizeof(ic->gname), WS_MAP_GROUP, _TRUNCATE);
+        ws_strcpy_trunc(ic->gname, sizeof(ic->gname), WS_MAP_GROUP);
     }
     return rc;
 }
@@ -106,16 +106,16 @@ int ws_ident(ws_identity *out) {
     if (t_ident_state < 0) return -1;
     out->uid = t_ident.uid;
     out->gid = t_ident.gid;
-    strncpy_s(out->user, sizeof(out->user), t_ident.user, _TRUNCATE);
-    strncpy_s(out->domain, sizeof(out->domain), t_ident.domain, _TRUNCATE);
-    strncpy_s(out->gname, sizeof(out->gname), t_ident.gname, _TRUNCATE);
+    ws_strcpy_trunc(out->user, sizeof(out->user), t_ident.user);
+    ws_strcpy_trunc(out->domain, sizeof(out->domain), t_ident.domain);
+    ws_strcpy_trunc(out->gname, sizeof(out->gname), t_ident.gname);
     return 0;
 }
 /* the account name of the current user, or "unknown" */
 const char *ws_user_name(void) {
     ws_identity id;
     if (ws_ident(&id) == 0 && id.user[0]) {
-        strncpy_s(t_ident.user, sizeof(t_ident.user), id.user, _TRUNCATE);
+        ws_strcpy_trunc(t_ident.user, sizeof(t_ident.user), id.user);
         return t_ident.user;
     }
     return "unknown";

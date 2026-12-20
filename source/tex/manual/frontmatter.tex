@@ -12,11 +12,11 @@
 
 \begin{center}
 \begin{minipage}{11.2cm}
-\coverrow{版本}{1.0.0（\code{winshell --version} 输出 \texttt{winshell 1.0.0}）}
+\coverrow{版本}{1.1.0（\code{winshell --version} 输出 \texttt{winshell 1.1.0}）}
 \coverrow{形态}{单文件控制台程序 \file{winshell.exe}，另有提权守护进程与图形安装程序}
 \coverrow{规模}{104 个 applet、39 个内建命令、143 条中文手册页、Lean 4 通配匹配与内存模型证明}
-\coverrow{实现}{C11 与 Win32 API（MSVC 19.44），安装程序为 Rust + egui}
-\coverrow{平台}{Windows 10 / 11，x64（另有 x86 构建路径）}
+\coverrow{实现}{C23 与 Win32 API（GCC 16.2 / MinGW-w64 14 / UCRT），安装程序为 Rust + egui}
+\coverrow{平台}{Windows 10 / 11，x64}
 \end{minipage}
 \end{center}
 
@@ -32,7 +32,7 @@
 
 在 Windows 上敲 \code{ls} 得到一堆“不是内部或外部命令”，或者在 WSL 之外想用 \code{grep -c}、\code{sed -n}、\code{find -name}，是很多人的日常摩擦。绕开它的办法通常有三类：装一个完整的 Linux（WSL2）、装一个 POSIX 模拟层（Cygwin、MSYS2）、或者干脆改用自己的肌肉记忆（PowerShell）。三者各有代价：WSL2 要开虚拟化、带一整套内核与发行版；Cygwin 与 MSYS2 要在旁边挂一个运行时 DLL 和一棵目录树；PowerShell 则是另一门语言。
 
-WinShell 走第四条路：用 C11 直接对着 Win32 写一个 shell，输入输出与命令语义尽量照 Linux 来，遇到 Windows 根本没有对应机制的东西（例如信号与 \code{trap}）就明确删掉并返回 \code{127}，而不是伪造一个看起来能跑的假实现。整个程序是一个 约 0.86 MiB 的 \file{winshell.exe}，除 MSVC 运行库外不依赖任何第三方库：正则引擎、通配匹配、算术求值、手册系统、引用计数运行时都是自带实现。
+WinShell 走第四条路：用 C23 直接对着 Win32 写一个 shell，输入输出与命令语义尽量照 Linux 来，遇到 Windows 根本没有对应机制的东西（例如信号与 \code{trap}）就明确删掉并返回 \code{127}，而不是伪造一个看起来能跑的假实现。整个程序是一个约 0.94 MiB 的 \file{winshell.exe}，由 GCC/MinGW-w64 静态链接 libgcc，除系统 UCRT 外不依赖任何第三方库：正则引擎、通配匹配、算术求值、手册系统、引用计数运行时都是自带实现。
 
 这份说明书面向三类读者：想直接用它的人（第 5、6 章）、想改它或给它加命令的人（第 3、4、7 章）、以及想判断“它到底靠不靠谱”的人（第 7 至 12 章）。文中所有数字都取自仓库当前状态或本机实测，不是估算。
 

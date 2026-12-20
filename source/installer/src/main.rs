@@ -34,8 +34,15 @@ use eframe::egui::{
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon_rgba.bin");
 const ICON_SIZE: u32 = 64;
 
-const DEFAULT_DIR: &str = r"C:\Program Files\WinShell";
-const VERSION_LINE: &str = "1.0.0 · Windows 上的 GNU/Linux 命令行";
+const VERSION_LINE: &str = "1.1.0 · Windows 上的 GNU/Linux 命令行";
+
+fn default_dir() -> String {
+    sys::program_files_dir()
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files"))
+        .join("WinShell")
+        .to_string_lossy()
+        .into_owned()
+}
 
 // ---------------------------------------------------------------- 设计 token
 // 每个色对都在 assets/design-tokens.json 里登记并跑过 check.ps1。
@@ -126,7 +133,7 @@ impl InstallerApp {
         }
 
         Self {
-            dir: sys::registered_install_dir().unwrap_or_else(|| DEFAULT_DIR.to_string()),
+            dir: sys::registered_install_dir().unwrap_or_else(default_dir),
             elevated: sys::is_elevated(),
             page: Page::Setup,
             busy: None,
@@ -405,10 +412,11 @@ impl InstallerApp {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 96.0 - 8.0).max(160.0);
+            let default_hint = default_dir();
             let edit = egui::TextEdit::singleline(&mut self.dir)
                 .font(body(13.0))
                 .text_color(TEXT)
-                .hint_text(DEFAULT_DIR);
+                .hint_text(default_hint);
             let response = ui.add_sized(Vec2::new(width, CONTROL_H), edit);
             if response.has_focus() {
                 ui.painter().rect_stroke(
@@ -421,13 +429,13 @@ impl InstallerApp {
                 self.confirm_uninstall = false;
             }
             if button(ui, "恢复默认", Kind::Secondary, 88.0, true).clicked() {
-                self.dir = DEFAULT_DIR.to_string();
+                self.dir = default_dir();
                 self.confirm_uninstall = false;
             }
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("这个目录会加入系统 PATH，不需要重启，新开的终端就能直接用。")
+            RichText::new("目录必须是 Program Files 的直接子目录，以保护 SYSTEM 守护进程；安装后会加入系统 PATH。")
                 .font(body(11.0))
                 .color(MUTED),
         );
@@ -953,7 +961,7 @@ fn main() -> eframe::Result<()> {
     if std::env::args().any(|arg| arg == "--check") {
         sys::attach_parent_console();
         let dir = PathBuf::from(
-            sys::registered_install_dir().unwrap_or_else(|| DEFAULT_DIR.to_string()),
+            sys::registered_install_dir().unwrap_or_else(default_dir),
         );
         let report = install::status(&dir);
         let mut ok = true;

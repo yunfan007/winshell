@@ -7,6 +7,7 @@
 // =============================================================================
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sys::{PAYLOAD_DAEMON, PAYLOAD_SHELL};
 
@@ -22,10 +23,87 @@ pub static DAEMON: &[u8] = include_bytes!(concat!(
 /// 把两个载荷写到 `dir` 下；已存在的文件会被覆盖。
 pub fn write_all(dir: &Path) -> Result<(), String> {
     for (name, data) in [(PAYLOAD_SHELL, SHELL), (PAYLOAD_DAEMON, DAEMON)] {
-        let to = dir.join(name);
-        std::fs::write(&to, data).map_err(|e| format!("无法写入 {}：{e}", to.display()))?;
+        write_one(&dir.join(name), data)?;
     }
     Ok(())
+}
+
+fn write_one(to: &Path, data: &[u8]) -> Result<(), String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    let temp = to.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), stamp));
+    std::fs::write(&temp, data)
+        .map_err(|e| format!("无法写入临时载荷 {}：{e}", temp.display()))?;
+
+    if to.exists() {
+        let metadata = std::fs::metadata(to)
+            .map_err(|e| format!("无法检查现有载荷 {}：{e}", to.display()))?;
+        if metadata.permissions().readonly() {
+            let mut permissions = metadata.permissions();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(to, permissions)
+                .map_err(|e| format!("无法清除现有载荷只读属性 {}：{e}", to.display()))?;
+        }
+        // Replacing instead of truncating also removes stale NTFS alternate
+        // streams such as the mode metadata written by WinShell's chmod.
+        if let Err(error) = std::fs::remove_file(to) {
+            let _ = std::fs::remove_file(&temp);
+            let hint = if error.raw_os_error() == Some(5) {
+                "（拒绝访问；请确认安装器已通过 UAC 提权，并关闭正在运行的 WinShell 窗口后重试）"
+            } else {
+                ""
+            };
+            return Err(format!("无法替换现有载荷 {}：{error}{hint}", to.display()));
+        }
+    }
+    if let Err(error) = std::fs::rename(&temp, to) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("无法安装载荷 {}：{error}", to.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_one;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn replaces_read_only_existing_payload() {
+        let root = std::env::temp_dir().join(format!(
+            "winshell-readonly-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let target = root.join("winshell.exe");
+        std::fs::write(&target, b"old payload").unwrap();
+        let mut permissions = std::fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&target, permissions).unwrap();
+        assert!(
+            std::fs::write(&target, b"old direct-write behavior").is_err(),
+            "baseline direct overwrite should fail on a read-only Windows target"
+        );
+
+        write_one(&target, b"new payload").unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new payload");
+        assert!(!std::fs::metadata(&target).unwrap().permissions().readonly());
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            1,
+            "no temporary file should be left behind"
+        );
+    }
 }
 
 /// 载荷的摘要，界面与安装日志里用来证明装的到底是哪一版。

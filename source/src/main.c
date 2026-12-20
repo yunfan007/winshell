@@ -53,7 +53,7 @@ static void out_literal(const char *text) { raw_out(GetStdHandle(STD_OUTPUT_HAND
 
 static void err_literal(const char *text) { raw_out(GetStdHandle(STD_ERROR_HANDLE), text); }
 
-__declspec(thread) shell *g_shell = NULL;
+WS_THREAD_LOCAL shell *g_shell = NULL;
 
 /* 启动时把父进程环境导入变量表并标记为导出；同名变量只保留第一个，
  * 避免重复项让 env/printenv 输出两遍。
@@ -469,7 +469,7 @@ int wmain(int argc, wchar_t **wargv) {
        mode on the first allocation, and wmain itself allocates the UTF-8 argv. */
     for (int i = 1; i < argc; i++) {
         if (wcscmp(wargv[i], L"--memcheck") == 0) {
-            if (!getenv("WS_MEMCHECK")) _wputenv_s(L"WS_MEMCHECK", L"2");
+            if (!getenv("WS_MEMCHECK")) ws_wputenv(L"WS_MEMCHECK", L"2");
             break;
         }
     }

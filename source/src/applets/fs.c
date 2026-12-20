@@ -102,7 +102,7 @@ static wchar_t *mode_stream_path(const char *path) {
         return NULL;
     }
     xfree(w);
-    wcscat_s(abs, (size_t)need + 16, WS_MODE_STREAM);
+    ws_wcscat(abs, (size_t)need + 16, WS_MODE_STREAM);
     return abs;
 }
 
@@ -190,7 +190,7 @@ static void ls_time_str(FILETIME ft, strbuf *out) {
                                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     time_t t = (time_t)filetime_to_unix(ft);
     struct tm tmv;
-    if (localtime_s(&tmv, &t) != 0 || t == 0) {
+    if (ws_localtime(&tmv, &t) != 0 || t == 0) {
         sb_adds(out, "??? ?? ??:??");
         return;
     }
@@ -982,9 +982,9 @@ int ws_remove_tree(const char *path) {
 static int rm_confirm(const char *kind, const char *path) {
     /* per-thread buffer: `rm -i` in two pipeline stages must not share a
        read-ahead cursor, and the applet may run on any stage thread */
-    static __declspec(thread) char buf[512];
-    static __declspec(thread) size_t len, pos;
-    static __declspec(thread) int eof;
+    static WS_THREAD_LOCAL char buf[512];
+    static WS_THREAD_LOCAL size_t len, pos;
+    static WS_THREAD_LOCAL int eof;
     errf("rm: remove %s '%s'? ", kind, path);
     if (pos >= len && !eof) {
         size_t got = 0;
@@ -1194,7 +1194,7 @@ int applet_mkdir(int argc, char **argv) {
             if (norm[0] == '/') sb_addc(&part, '/');
             char *copy = xstrdup(norm);
             char *save = NULL;
-            for (char *tok = strtok_s(copy, "/", &save); tok; tok = strtok_s(NULL, "/", &save)) {
+            for (char *tok = ws_strtok(copy, "/", &save); tok; tok = ws_strtok(NULL, "/", &save)) {
                 if (part.len && part.data[part.len - 1] != '/') sb_addc(&part, '/');
                 sb_adds(&part, tok);
                 if (!ws_file_exists(sb_cstr(&part))) {
@@ -1352,7 +1352,7 @@ static int touch_parse_stamp(const char *s, FILETIME *out) {
     } else {
         time_t now = time(NULL);
         struct tm cur;
-        localtime_s(&cur, &now);
+        ws_localtime(&cur, &now);
         year = cur.tm_year + 1900;
     }
     int mo = (digits[pos] - '0') * 10 + (digits[pos + 1] - '0');
@@ -1382,9 +1382,9 @@ static int touch_parse_iso(const char *s, FILETIME *out) {
         return 0;
     }
     int y = 0, mo = 1, d = 1, hh = 0, mi = 0, se = 0;
-    int got = sscanf_s(s, "%d-%d-%d%*1[ T]%d:%d:%d", &y, &mo, &d, &hh, &mi, &se);
+    int got = sscanf(s, "%d-%d-%d%*1[ T]%d:%d:%d", &y, &mo, &d, &hh, &mi, &se);
     if (got < 3) {
-        got = sscanf_s(s, "%d-%d-%d", &y, &mo, &d);
+        got = sscanf(s, "%d-%d-%d", &y, &mo, &d);
         if (got < 3) return -1;
         hh = mi = se = 0;
     }
@@ -2005,13 +2005,13 @@ static int stat_fill(const char *path, statinfo *st) {
        everything under this shell was created by this user anyway. */
     ws_identity me;
     if (ws_ident(&me) == 0) {
-        strncpy_s(st->owner, sizeof(st->owner), me.user, _TRUNCATE);
-        strncpy_s(st->gname, sizeof(st->gname), me.gname, _TRUNCATE);
+        ws_strcpy_trunc(st->owner, sizeof(st->owner), me.user);
+        ws_strcpy_trunc(st->gname, sizeof(st->gname), me.gname);
         st->uid = me.uid;
         st->gid = me.gid;
     }
-    if (!st->owner[0]) strncpy_s(st->owner, sizeof(st->owner), "unknown", _TRUNCATE);
-    if (!st->gname[0]) strncpy_s(st->gname, sizeof(st->gname), "unknown", _TRUNCATE);
+    if (!st->owner[0]) ws_strcpy_trunc(st->owner, sizeof(st->owner), "unknown");
+    if (!st->gname[0]) ws_strcpy_trunc(st->gname, sizeof(st->gname), "unknown");
     return 0;
 }
 
@@ -3106,5 +3106,3 @@ int applet_truncate(int argc, char **argv) {
     }
     return status;
 }
-
-

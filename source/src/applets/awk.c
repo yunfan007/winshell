@@ -943,9 +943,9 @@ static void aexec_stmt(const char *stmt) {
         if (!strchr(head, ';')) {
             char *h = xstrdup(head);
             char *save = NULL;
-            char *w1 = strtok_s(h, " \t", &save);
-            char *w2 = strtok_s(NULL, " \t", &save);
-            char *w3 = strtok_s(NULL, " \t", &save);
+            char *w1 = ws_strtok(h, " \t", &save);
+            char *w2 = ws_strtok(NULL, " \t", &save);
+            char *w3 = ws_strtok(NULL, " \t", &save);
             if (w1 && w2 && w3 && strcmp(w2, "in") == 0) {
                 aarray *a = awk_array(w3, 0);
                 if (a) {
@@ -1240,11 +1240,6 @@ int applet_awk(int argc, char **argv) {
     if (!prog) {
         errf("awk: missing program\n");
         return 2;
-    }
-    for (int i = 1; i < argc; i++) {
-        /* 第二轮只收集程序之后的文件；上面的循环已经消费到程序位置 */
-        (void)i;
-        break;
     }
     int prog_pos = 0;
     for (int i = 1; i < argc; i++) {

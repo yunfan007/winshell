@@ -1124,7 +1124,7 @@ size_t ws_doc_count(void) {
 const ws_doc *ws_doc_find(const char *name) {
     if (!name || !*name) return NULL;
     for (size_t i = 0; i < ws_doc_count(); i++)
-        if (_stricmp(g_docs[i].name, name) == 0) return &g_docs[i];
+        if (ws_strcasecmp(g_docs[i].name, name) == 0) return &g_docs[i];
     return NULL;
 }
 
@@ -1216,7 +1216,7 @@ int ws_doc_verify(void) {
     }
     for (size_t i = 0; i < ws_doc_count(); i++)
         for (size_t j = i + 1; j < ws_doc_count(); j++)
-            if (_stricmp(g_docs[i].name, g_docs[j].name) == 0) {
+        if (ws_strcasecmp(g_docs[i].name, g_docs[j].name) == 0) {
                 errf("man: 重复的手册页：%s\n", g_docs[i].name);
                 dup++;
             }

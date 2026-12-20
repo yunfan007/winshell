@@ -89,7 +89,7 @@ static int has_path_sep(const char *s) {
 static const char *pathext(void) {
     /* per-thread: pipeline stages run as threads and resolve programs at the
        same time, so a plain static buffer here would be a data race */
-    static __declspec(thread) char buf[512];
+    static WS_THREAD_LOCAL char buf[512];
     DWORD n = GetEnvironmentVariableA("PATHEXT", buf, sizeof(buf));
     if (n == 0 || n >= sizeof(buf)) strcpy(buf, ".COM;.EXE;.BAT;.CMD");
     return buf;
@@ -108,7 +108,7 @@ char *find_executable(shell *sh, const char *name) {
         if (ws_file_exists(name)) return xstrdup(name);
         char *copy = xstrdup(pathext());
         char *save = NULL;
-        for (char *e = strtok_s(copy, ";", &save); e; e = strtok_s(NULL, ";", &save)) {
+        for (char *e = ws_strtok(copy, ";", &save); e; e = ws_strtok(NULL, ";", &save)) {
             size_t len = strlen(name) + strlen(e) + 1;
             char *cand = (char *)xmalloc(len);
             snprintf(cand, len, "%s%s", name, e);
@@ -126,8 +126,8 @@ char *find_executable(shell *sh, const char *name) {
     char *copy = xstrdup(path);
     char *save = NULL;
     char *result = NULL;
-    for (char *dir = strtok_s(copy, ";", &save); dir && !result;
-         dir = strtok_s(NULL, ";", &save)) {
+    for (char *dir = ws_strtok(copy, ";", &save); dir && !result;
+         dir = ws_strtok(NULL, ";", &save)) {
         while (*dir == ' ') dir++;
         if (!*dir) continue;
         char *base = path_join(dir, name);
@@ -137,7 +137,7 @@ char *find_executable(shell *sh, const char *name) {
         }
         char *ecopy = xstrdup(pathext());
         char *esave = NULL;
-        for (char *e = strtok_s(ecopy, ";", &esave); e; e = strtok_s(NULL, ";", &esave)) {
+        for (char *e = ws_strtok(ecopy, ";", &esave); e; e = ws_strtok(NULL, ";", &esave)) {
             size_t len = strlen(base) + strlen(e) + 1;
             char *cand = (char *)xmalloc(len);
             snprintf(cand, len, "%s%s", base, e);
@@ -1611,4 +1611,3 @@ int job_wait_id(shell *sh, int id, int *status) {
     }
     return -1;
 }
-

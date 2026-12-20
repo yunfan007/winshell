@@ -755,7 +755,7 @@ static void diff_stamp(const char *path, strbuf *b) {
     int nsec = (int)((u.QuadPart % 10000000ULL) * 100);
     time_t t = (time_t)secs;
     struct tm tmv;
-    if (localtime_s(&tmv, &t) != 0) return;
+    if (ws_localtime(&tmv, &t) != 0) return;
     long off = 0;
     TIME_ZONE_INFORMATION tzi;
     DWORD r = GetTimeZoneInformation(&tzi);
@@ -793,7 +793,7 @@ static void diff_stamp_ctime(const char *path, strbuf *b) {
     long long secs = (long long)(u.QuadPart / 10000000ULL) - 11644473600LL;
     time_t t = (time_t)secs;
     struct tm tmv;
-    if (localtime_s(&tmv, &t) != 0) return;
+    if (ws_localtime(&tmv, &t) != 0) return;
     int wd = tmv.tm_wday, mo = tmv.tm_mon;
     if (wd < 0 || wd > 6 || mo < 0 || mo > 11) return;
     sb_printf(b, "%s %s %2d %02d:%02d:%02d %04d", wday[wd], mon[mo], tmv.tm_mday, tmv.tm_hour,

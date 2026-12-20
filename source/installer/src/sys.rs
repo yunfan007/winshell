@@ -10,11 +10,21 @@
 // =============================================================================
 
 use std::os::windows::process::CommandExt;
+use std::os::windows::ffi::OsStringExt;
 use std::process::Command;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::{EqualSid, OWNER_SECURITY_INFORMATION};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::UI::Shell::{
+    IsUserAnAdmin, SHGetKnownFolderPath, ShellExecuteW, FOLDERID_ProgramData,
+    FOLDERID_ProgramFiles,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST};
 
 const CREATE_NO_WINDOW: u32 = 0x0800;
@@ -35,7 +45,21 @@ fn wide(text: &str) -> Vec<u16> {
 /// Runs a program and returns stdout+stderr. `Err` carries the exit code and
 /// whatever the tool printed, so the GUI can show the real reason.
 pub fn run(program: &str, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new(program);
+    if program.contains(['\\', '/', ':']) {
+        return Err(format!("拒绝启动非系统目录中的工具：{program}"));
+    }
+    let mut system_dir = vec![0u16; 32768];
+    let len = unsafe { GetSystemDirectoryW(system_dir.as_mut_ptr(), system_dir.len() as u32) };
+    if len == 0 || len as usize >= system_dir.len() {
+        return Err(format!("无法解析 System32 目录（Win32 错误 {}）", unsafe {
+            windows_sys::Win32::Foundation::GetLastError()
+        }));
+    }
+    let mut executable = std::ffi::OsString::from_wide(&system_dir[..len as usize]);
+    executable.push("\\");
+    executable.push(program);
+    executable.push(".exe");
+    let mut command = Command::new(executable);
     command.args(args).creation_flags(CREATE_NO_WINDOW);
     let output = command
         .output()
@@ -136,6 +160,114 @@ pub fn local_ipc_reachable() -> bool {
         .write(true)
         .open(PIPE_NAME)
         .is_ok()
+}
+
+fn known_folder_path(
+    folder: &windows_sys::core::GUID,
+    name: &str,
+) -> Result<std::path::PathBuf, String> {
+    let mut path = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(folder, 0, std::ptr::null_mut(), &mut path) };
+    if hr < 0 || path.is_null() {
+        return Err(format!("无法解析 Windows {name} 目录（HRESULT 0x{:08X}）", hr as u32));
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *path.add(len) != 0 {
+            len += 1;
+        }
+    }
+    let value = unsafe { std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len)) };
+    unsafe { CoTaskMemFree(path.cast()) };
+    Ok(std::path::PathBuf::from(value))
+}
+
+/// Use Windows Known Folder APIs instead of inherited environment variables,
+/// which a non-elevated parent process could override before the UAC relaunch.
+pub fn program_data_dir() -> Result<std::path::PathBuf, String> {
+    known_folder_path(&FOLDERID_ProgramData, "ProgramData")
+}
+
+pub fn program_files_dir() -> Result<std::path::PathBuf, String> {
+    known_folder_path(&FOLDERID_ProgramFiles, "Program Files")
+}
+
+/// Replace inherited permissions on a system-owned directory tree with a
+/// fixed-SID allow-list. This protects SYSTEM-launched binaries and sudoers.
+pub fn secure_system_tree(path: &std::path::Path) -> Result<(), String> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| format!("路径包含 Windows 不支持的字符：{}", path.display()))?;
+    // Reset first so pre-existing explicit grants such as Everyone:Modify
+    // cannot survive merely removing inherited entries. Use Administrators as
+    // owner: assigning SYSTEM requires SeRestorePrivilege and fails with 1307
+    // on ordinary elevated administrator tokens. The group is deny-only in a
+    // filtered token, so it does not let an unelevated process rewrite the ACL.
+    run("icacls", &[path, "/reset", "/T"])?;
+    run("icacls", &[path, "/setowner", "*S-1-5-32-544", "/T"])?;
+    run(
+        "icacls",
+        &[
+            path,
+            "/inheritance:r",
+            "/T",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-32-545:(OI)(CI)RX",
+        ],
+    )?;
+    run("icacls", &[path, "/verify", "/T"])?;
+    verify_admin_owner(std::path::Path::new(path))
+}
+
+fn verify_admin_owner(path: &std::path::Path) -> Result<(), String> {
+    let path_wide = wide(&path.to_string_lossy());
+    let sid_text = wide("S-1-5-32-544");
+    let mut expected_sid = std::ptr::null_mut();
+    let converted = unsafe { ConvertStringSidToSidW(sid_text.as_ptr(), &mut expected_sid) };
+    if converted == 0 || expected_sid.is_null() {
+        return Err("无法创建 Administrators SID 以验证安全目录所有者".into());
+    }
+    let mut owner = std::ptr::null_mut();
+    let mut descriptor = std::ptr::null_mut();
+    let error = unsafe {
+        GetNamedSecurityInfoW(
+            path_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    let matches = error == 0 && !owner.is_null() && unsafe { EqualSid(owner, expected_sid) != 0 };
+    if !descriptor.is_null() {
+        unsafe { windows_sys::Win32::Foundation::LocalFree(descriptor.cast()) };
+    }
+    unsafe { windows_sys::Win32::Foundation::LocalFree(expected_sid.cast()) };
+    if !matches {
+        return Err(format!(
+            "安全对象所有者不是 Administrators 或读取失败（{}，Win32 错误 {error}）",
+            path.display()
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("无法枚举安全目录 {}：{e}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!("安全目录树包含重解析点：{}", path.display()));
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)
+            .map_err(|e| format!("无法枚举安全目录 {}：{e}", path.display()))?
+        {
+            let entry = entry.map_err(|e| format!("无法读取安全目录项：{e}"))?;
+            verify_admin_owner(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ registry

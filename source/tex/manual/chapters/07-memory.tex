@@ -99,6 +99,6 @@ ARC 自检覆盖这些性质：retain/release 配对、弱引用在对象存活�
 
 守护进程另有 \code{winshelld --selftest}，覆盖引号、帧格式、会话令牌、常量时间比较与白名单五项，发布前 5/5 通过。
 
-静态检查使用 MSVC 的 \code{/analyze}（\code{/std:c11 /W4 /permissive-}）。源码审计只保留系统头文件自带的 SAL 注解告警；这类告警来自 SDK，不在项目代码里改。
+静态检查使用 GCC 的 \code{-Wall -Wextra -Wpedantic -Wformat=2 -Wshadow -Wconversion}，并在 release 构建中以 LTO 做跨文件分析；\code{-Config analyze} 另外启用 GCC \code{-fanalyzer} 路径敏感分析。WinLibs GCC 不附带 AddressSanitizer 运行库，因此构建脚本不再提供 ASan 档。
 
 % ================================================================ 第 8 章

@@ -15,6 +15,7 @@
 // =============================================================================
 
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::sys::{self, PAYLOAD_DAEMON, PAYLOAD_SHELL, TASK_NAME};
@@ -26,18 +27,66 @@ fn step(report: &mut Report, ok: bool, text: impl Into<String>) -> bool {
     ok
 }
 
-// 安装器的数据目录（%LOCALAPPDATA%\WinShell）。日志、清单、临时文件都在
+// 安装器的数据目录（%ProgramData%\WinShell）。日志、清单、临时文件都在
 // 这里，卸载时保留，便于用户事后排查。
-fn data_dir() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("WinShell")
+fn data_dir() -> Result<PathBuf, String> {
+    Ok(sys::program_data_dir()?.join("WinShell"))
+}
+
+/// A Windows drive prefix (for example `\\?\C:`) is not itself a directory.
+/// Walk real ancestors, not Components, and reject *all* reparse tags.
+fn validate_directory_chain(path: &Path) -> Result<(), String> {
+    for directory in path.ancestors() {
+        let metadata = fs::symlink_metadata(directory)
+            .map_err(|e| format!("无法检查安装路径 {}：{e}", directory.display()))?;
+        if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+            return Err(format!("路径必须是普通目录，不能含重解析点：{}", directory.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Canonical paths are useful for checking containment, but PATH, registry
+/// entries and Task Scheduler must use a conventional drive-qualified path.
+fn external_install_path(path: &Path) -> Result<PathBuf, String> {
+    let text = path.to_str().ok_or_else(|| "安装路径无法转换为 Unicode".to_string())?;
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":\\" {
+        return Err("SYSTEM 守护进程必须安装到本机磁盘的绝对路径".into());
+    }
+    Ok(PathBuf::from(text))
+}
+
+fn prepare_data_dir() -> Result<PathBuf, String> {
+    let requested = data_dir()?;
+    let parent = requested
+        .parent()
+        .ok_or_else(|| "ProgramData 路径缺少父目录".to_string())?;
+    let parent = fs::canonicalize(parent)
+        .map_err(|e| format!("无法解析 ProgramData {}：{e}", parent.display()))?;
+    fs::create_dir_all(&requested)
+        .map_err(|e| format!("无法创建 {}：{e}", requested.display()))?;
+    let metadata = fs::symlink_metadata(&requested)
+        .map_err(|e| format!("无法检查数据目录 {}：{e}", requested.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!("数据目录不能是重解析点：{}", requested.display()));
+    }
+    let canonical = fs::canonicalize(&requested)
+        .map_err(|e| format!("无法解析数据目录 {}：{e}", requested.display()))?;
+    if canonical.parent() != Some(parent.as_path()) {
+        return Err(format!("数据目录解析到了预期位置之外：{}", canonical.display()));
+    }
+    validate_directory_chain(&canonical)?;
+    sys::secure_system_tree(&canonical)?;
+    external_install_path(&canonical)
 }
 
 /// schtasks wants a Unicode XML file; UTF-16LE with a BOM.
 fn task_xml(daemon: &Path) -> Vec<u8> {
-    let command = daemon.to_string_lossy();
+    // Install paths can contain XML metacharacters (for example, "R&D").
+    // Escape them before embedding the path as XML text.
+    let command = xml_escape(&daemon.to_string_lossy());
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -86,10 +135,61 @@ fn task_xml(daemon: &Path) -> Vec<u8> {
     bytes
 }
 
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn write_task_file(dir: &Path, daemon: &Path) -> Result<PathBuf, String> {
     let path = dir.join("elevation-task.xml");
     fs::write(&path, task_xml(daemon)).map_err(|e| format!("无法写入任务定义：{e}"))?;
     Ok(path)
+}
+
+/// The SYSTEM daemon must never be launched from a user-writable location.
+/// Require the canonical target to remain below Program Files and reject
+/// reparse-point components before tightening its ACL.
+fn prepare_install_dir(install_dir: &Path) -> Result<PathBuf, String> {
+    let program_files = sys::program_files_dir()?;
+    let program_files = fs::canonicalize(&program_files)
+        .map_err(|e| format!("无法解析 Program Files 目录：{e}"))?;
+    let requested = if install_dir.is_absolute() {
+        install_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("无法读取当前目录：{e}"))?
+            .join(install_dir)
+    };
+    let requested_parent = requested
+        .parent()
+        .ok_or_else(|| "安装目录缺少父目录".to_string())?;
+    let canonical_parent = fs::canonicalize(requested_parent)
+        .map_err(|e| format!("无法解析安装目录的父目录 {}：{e}", requested_parent.display()))?;
+    if canonical_parent != program_files {
+        return Err(format!(
+            "SYSTEM 守护进程必须直接安装在 Program Files 的专用子目录中：{}",
+            requested.display()
+        ));
+    }
+    fs::create_dir_all(&requested)
+        .map_err(|e| format!("无法创建 {}：{e}", requested.display()))?;
+    let requested_meta = fs::symlink_metadata(&requested)
+        .map_err(|e| format!("无法检查安装目录 {}：{e}", requested.display()))?;
+    if requested_meta.file_type().is_symlink() {
+        return Err(format!("安装目录不能是重解析点：{}", requested.display()));
+    }
+    let canonical = fs::canonicalize(&requested)
+        .map_err(|e| format!("无法解析安装目录 {}：{e}", requested.display()))?;
+    if !canonical.starts_with(&program_files) {
+        return Err(format!(
+            "安装目录解析后越出了 Program Files：{}",
+            canonical.display()
+        ));
+    }
+    validate_directory_chain(&canonical)?;
+    sys::secure_system_tree(&canonical)?;
+    external_install_path(&canonical)
 }
 
 // 执行完整安装，返回逐步报告。已安装时按“修复安装”处理：覆盖二进制、
@@ -106,25 +206,32 @@ pub fn install(install_dir: &Path) -> Report {
         return report;
     }
 
-    // 0. stop any daemon from an earlier install/dev run.  It owns the same
-    //    named-pipe name and may keep running after the scheduled task is
-    //    replaced; the new client would then connect to an old image and
-    //    reject it as untrusted.  `taskkill` is allowed to fail when nothing
-    //    is running.
-    let _ = sys::run("schtasks", &["/End", "/TN", TASK_NAME]);
-    let _ = sys::run("taskkill", &["/F", "/IM", "winshelld.exe"]);
+    // Remove the old task before touching its executable. If ACL preparation or
+    // payload writing fails, a previous SYSTEM task must not start an unsafe
+    // or partially updated daemon at the next logon.
+    if sys::run("schtasks", &["/Query", "/TN", TASK_NAME]).is_ok() {
+        let _ = sys::run("schtasks", &["/End", "/TN", TASK_NAME]);
+        if let Err(error) = sys::run("schtasks", &["/Delete", "/TN", TASK_NAME, "/F"]) {
+            report.push((false, format!("无法停用旧的 SYSTEM 计划任务：{error}")));
+            return report;
+        }
+    }
     std::thread::sleep(std::time::Duration::from_millis(300));
 
     // 1. binaries（内嵌在安装器里，不再依赖旁边的文件）
-    let copied = (|| -> Result<(), String> {
-        fs::create_dir_all(install_dir).map_err(|e| format!("无法创建 {}：{e}", install_dir.display()))?;
-        crate::payload::write_all(install_dir)
+    let copied = (|| -> Result<PathBuf, String> {
+        let secure_dir = prepare_install_dir(install_dir)?;
+        crate::payload::write_all(&secure_dir)?;
+        // New files are owned by the elevated installer by default. Reapply
+        // owner and DACL rules after writing the payload, before task creation.
+        sys::secure_system_tree(&secure_dir)?;
+        Ok(secure_dir)
     })();
     step(
         &mut report,
         copied.is_ok(),
         match &copied {
-            Ok(()) => format!("已复制 winshell.exe 与 winshelld.exe 到 {}", install_dir.display()),
+            Ok(dir) => format!("已复制 winshell.exe 与 winshelld.exe 到 {}", dir.display()),
             Err(message) => message.clone(),
         },
     );
@@ -134,6 +241,7 @@ pub fn install(install_dir: &Path) -> Report {
 
     // 2. HKLM\SOFTWARE\WinShell:InstallDir, used by the client to verify that
     //    the pipe it connected to really is the daemon we installed
+    let install_dir = copied.as_ref().expect("successful copy has a secure directory");
     let dir_text = install_dir.to_string_lossy().to_string();
     let keyed = sys::set_install_dir(&dir_text);
     step(
@@ -161,9 +269,14 @@ pub fn install(install_dir: &Path) -> Report {
 
     // 4. allow list for sudo: the account that ran the installer
     let (user, sid) = sys::current_account();
-    let data = data_dir();
+    let data = match prepare_data_dir() {
+        Ok(path) => path,
+        Err(error) => {
+            report.push((false, error));
+            return report;
+        }
+    };
     let sudoers = (|| -> Result<PathBuf, String> {
-        fs::create_dir_all(&data).map_err(|e| format!("无法创建 {}：{e}", data.display()))?;
         let file = data.join("sudoers.txt");
         if !file.exists() {
             let body = format!(
@@ -175,6 +288,7 @@ pub fn install(install_dir: &Path) -> Report {
             );
             fs::write(&file, body).map_err(|e| format!("无法写入 sudoers.txt：{e}"))?;
         }
+        sys::secure_system_tree(&data)?;
         Ok(file)
     })();
     step(
@@ -185,10 +299,20 @@ pub fn install(install_dir: &Path) -> Report {
             Err(e) => e.clone(),
         },
     );
+    if sudoers.is_err() {
+        report.push((
+            false,
+            "白名单目录权限未能安全加固，已停止安装且不会注册 SYSTEM 任务".into(),
+        ));
+        return report;
+    }
 
     // 5. the logon task that runs the daemon as SYSTEM
     let task = (|| -> Result<(), String> {
         let xml = write_task_file(&data, &install_dir.join(PAYLOAD_DAEMON))?;
+        // The XML file itself was created by the elevated account; reset its
+        // owner and DACL before Task Scheduler reads a SYSTEM command from it.
+        sys::secure_system_tree(&data)?;
         sys::run(
             "schtasks",
             &[
@@ -299,9 +423,42 @@ pub fn uninstall(install_dir: &Path) -> Report {
         },
     );
 
-    let _ = fs::remove_dir(install_dir);
-    let _ = fs::remove_dir_all(data_dir());
-    report.push((true, "卸载完成（审计日志与白名单目录已清理）".into()));
+    // Only remove the installation directory when empty; never delete files
+    // that were not installed by WinShell. Keep ProgramData\WinShell because
+    // it contains the user's sudoers configuration and diagnostic logs.
+    let install_dir_result = match fs::remove_dir(install_dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Err(format!(
+            "安装目录仍含有其他文件，已保留：{}（{error}）",
+            install_dir.display()
+        )),
+        Err(error) => Err(format!("无法移除安装目录 {}：{error}", install_dir.display())),
+    };
+    step(
+        &mut report,
+        install_dir_result.is_ok(),
+        install_dir_result
+            .as_ref()
+            .map(|_| format!("已清理安装目录 {}（如有其他文件则保留）", install_dir.display()))
+            .unwrap_or_else(|error| error.clone()),
+    );
+
+    let ok = report.iter().all(|(step_ok, _)| *step_ok);
+    report.push((
+        ok,
+        if ok {
+            format!(
+                "卸载完成；用户数据与 sudo 白名单保留在 {}",
+                data_dir().map(|path| path.display().to_string()).unwrap_or_else(|_| "ProgramData".into())
+            )
+        } else {
+            format!(
+                "卸载未完全完成；用户数据与 sudo 白名单仍保留在 {}",
+                data_dir().map(|path| path.display().to_string()).unwrap_or_else(|_| "ProgramData".into())
+            )
+        },
+    ));
     report
 }
 
@@ -377,4 +534,85 @@ fn local_parts(_unix: i64) -> (i32, i32, i32, i32, i32, i32) {
         st.wMinute as i32,
         st.wSecond as i32,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{external_install_path, task_xml, validate_directory_chain, xml_escape};
+    use std::path::Path;
+
+    #[test]
+    fn xml_escape_protects_task_path_text() {
+        assert_eq!(xml_escape("A&B<C>D"), "A&amp;B&lt;C&gt;D");
+    }
+
+    #[test]
+    fn regression_canonical_prefix_is_not_a_directory() {
+        let root = std::fs::canonicalize(crate::sys::program_files_dir().unwrap()).unwrap();
+        let first = root.components().next().unwrap();
+        eprintln!("canonical={root:?}; first component={first:?}");
+        // Documents why probing every Component of canonicalize() fails before
+        // installation: its first component is a bare drive prefix, not C:\\.
+        assert!(std::fs::symlink_metadata(std::path::Path::new(first.as_os_str())).is_err());
+        assert!(std::fs::symlink_metadata(&root).unwrap().is_dir());
+        validate_directory_chain(&root).expect("canonical Program Files must pass directory validation");
+        let external = external_install_path(&root).unwrap();
+        assert!(!external.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(std::fs::canonicalize(external).unwrap(), root);
+    }
+
+    #[test]
+    fn external_paths_reject_unc_and_relative_locations() {
+        assert!(external_install_path(Path::new(r"relative\WinShell")).is_err());
+        assert!(external_install_path(Path::new(r"\\server\share\WinShell")).is_err());
+        assert!(external_install_path(Path::new(r"\\?\UNC\server\share\WinShell")).is_err());
+        assert_eq!(
+            external_install_path(Path::new(r"\\?\C:\Program Files\WinShell")).unwrap(),
+            Path::new(r"C:\Program Files\WinShell")
+        );
+    }
+
+    #[test]
+    fn payload_can_be_extracted_and_run_in_unicode_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "winshell-install-中文 & space-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        validate_directory_chain(&canonical).unwrap();
+        let external = external_install_path(&canonical).unwrap();
+        crate::payload::write_all(&external).unwrap();
+        for (name, args, expected) in [
+            ("winshell.exe", vec!["-c", "echo installed-payload"], "installed-payload"),
+            ("winshelld.exe", vec!["--selftest"], "winshelld selftest: 5/5"),
+        ] {
+            let output = std::process::Command::new(external.join(name))
+                .args(args).output().unwrap();
+            assert!(output.status.success(), "{name} failed: {}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
+        }
+    }
+
+    #[test]
+    fn task_xml_is_utf16le_and_escapes_daemon_path() {
+        let path = Path::new(r"C:\Program Files\R&D\WinShell\winshelld.exe");
+        let bytes = task_xml(path);
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .collect();
+        let xml = String::from_utf16(&units).expect("task XML should be valid UTF-16");
+        assert!(xml.contains(
+            r"<Command>C:\Program Files\R&amp;D\WinShell\winshelld.exe</Command>"
+        ));
+        assert!(xml.contains("<Arguments>--pipe winshell-elevate-v1</Arguments>"));
+    }
 }

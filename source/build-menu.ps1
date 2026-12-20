@@ -23,7 +23,7 @@
     多个值用逗号分隔。选择 installer 时会自动补上 shell。
 
 .PARAMETER Config
-    C 主程序构建配置：release、debug、asan。默认 release。
+    C 主程序构建配置：release、debug、analyze。默认 release。
     安装包只支持 release/x64；选择其它配置时安装包会自动取消。
 
 .PARAMETER NoPause
@@ -41,10 +41,9 @@
 param(
     [switch]$All,
 
-    [ValidateSet('shell', 'installer', 'manual', 'proof')]
     [string[]]$Only,
 
-    [ValidateSet('release', 'debug', 'asan')]
+    [ValidateSet('release', 'debug', 'analyze')]
     [string]$Config = 'release',
 
     [switch]$NoPause
@@ -79,7 +78,7 @@ $script:DistDir     = '..\build'
 $script:ManualDir   = 'tex\manual'
 $script:InstallerDir = 'installer'
 $script:ProofDir    = 'proof'
-$script:Version     = '1.0.0'
+$script:Version     = '1.1.0'
 $script:Status      = ''
 $script:Results     = @()
 $script:MenuCursor  = 0
@@ -91,6 +90,12 @@ $script:MenuCursor  = 0
 function Test-CommandExists {
     param([Parameter(Mandatory)][string]$Name)
     return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+function Test-GccAvailable {
+    if (Get-Command gcc.exe,x86_64-w64-mingw32-gcc.exe -ErrorAction SilentlyContinue) { return $true }
+    $portable = Join-Path $env:LOCALAPPDATA 'WinShell\toolchains\gcc\mingw64\bin\gcc.exe'
+    return (Test-Path -LiteralPath $portable)
 }
 
 function Get-PwshPath {
@@ -153,12 +158,12 @@ function Get-InstallerVersion {
 
 function Get-ShellOutputDir {
     if ($Config -eq 'release') { return 'build' }
-    $arch = if ($Config -eq 'asan') { 'x86' } else { 'x64' }
+    $arch = 'x64'
     return (Join-Path 'build' "$Config-$arch")
 }
 
 function Get-ConfigLabel {
-    $arch = if ($Config -eq 'asan') { 'x86' } else { 'x64' }
+    $arch = 'x64'
     return "$Config / $arch"
 }
 
@@ -176,7 +181,7 @@ function New-MenuItems {
             Key      = 'shell'
             Number   = '1'
             Title    = '主程序 winshell.exe + winshelld.exe'
-            Hint     = 'C11 / MSVC；生成 shell 与 SYSTEM 提权守护进程'
+            Hint     = 'C23 / GCC 16+ MinGW-w64；生成 shell 与 SYSTEM 提权守护进程'
             Selected = $true
         }
         [pscustomobject]@{
@@ -213,7 +218,7 @@ function Sync-MenuSelection {
     if ($installer.Selected) { $shell.Selected = $true }
 
     # build.ps1 的 release 输出固定在 build\，安装器也从这个路径 include_bytes!，
-    # 所以 debug/asan 配置下安装包不可用。
+    # 所以 debug/analyze 配置下安装包不可用。
     if ($installer.Selected -and -not (Test-InstallerConfig)) {
         $installer.Selected = $false
         $script:Status = '安装包需要 release/x64，已自动取消；请先切回 release。'
@@ -269,6 +274,7 @@ function Show-Menu {
     Write-Host ''
     $tools = @(
         @{ Name = 'pwsh';    Label = 'pwsh';    Ok = (Get-PwshPath) -ne $null },
+        @{ Name = 'gcc';     Label = 'gcc';     Ok = (Test-GccAvailable) },
         @{ Name = 'cargo';   Label = 'cargo';   Ok = (Test-CommandExists 'cargo') },
         @{ Name = 'xelatex'; Label = 'xelatex'; Ok = (Test-CommandExists 'xelatex') },
         @{ Name = 'lake';    Label = 'lake';    Ok = (Test-CommandExists 'lake') }
@@ -349,7 +355,7 @@ function Toggle-Index {
 
 function Switch-Config {
     param($Items)
-    $order = @('release', 'debug', 'asan')
+    $order = @('release', 'debug', 'analyze')
     $next = ($order.IndexOf($script:Config) + 1) % $order.Count
     $script:Config = $order[$next]
     $script:Status = ''
@@ -661,6 +667,19 @@ function Show-Summary {
 # ---------------------------------------------------------------------------
 
 $items = New-MenuItems
+
+if ($Only) {
+    # `pwsh -File .\build-menu.ps1 -Only shell,installer` passes the comma-joined
+    # value as one string, while an in-session call passes a real array. Accept
+    # both and reject unknown component names explicitly.
+    $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $validKeys = @('shell', 'installer', 'manual', 'proof')
+    foreach ($key in $Only) {
+        if ($validKeys -notcontains $key) {
+            throw "未知组件 '$key'；可取值：$($validKeys -join ', ')。"
+        }
+    }
+}
 
 if ($All -and $Only) {
     throw '不能同时使用 -All 和 -Only。'

@@ -15,6 +15,7 @@
  * ==========================================================================*/
 #include "shell.h"
 #include <ctype.h>
+#include <limits.h>
 
 static void wseg_scan(hnd self, arc_visit_fn visit, void *ctx) {
     wseg *s = (wseg *)self;
@@ -176,6 +177,10 @@ static void ansi_c_quote(lx *L, word *w) {
         }
         L->i++;
         int e = peek(L);
+        if (!e) {
+            set_err(L, "syntax error: unexpected end of file in $'...'");
+            break;
+        }
         L->i++;
         switch (e) {
         case 'n': sb_addc(&b, '\n'); break;
@@ -210,9 +215,6 @@ static void ansi_c_quote(lx *L, word *w) {
             sb_addc(&b, (char)v);
             break;
         }
-        case 0:
-            set_err(L, "syntax error: unexpected end of file in $'...'");
-            break;
         default:
             sb_addc(&b, '\\');
             sb_addc(&b, (char)e);
@@ -521,11 +523,31 @@ static int brace_alts(const char *body, size_t len, strvec *out) {
     char *dots = strstr(text, "..");
     if (dots) {
         char *end1 = NULL, *end2 = NULL;
+        errno = 0;
         long a = strtol(text, &end1, 10);
+        int range_overflow = errno == ERANGE;
+        errno = 0;
         long b = strtol(dots + 2, &end2, 10);
-        if (end1 == dots && end2) {
+        range_overflow |= errno == ERANGE;
+        if (!range_overflow && end1 == dots && end2) {
             long step = 1;
-            if (*end2 == '.' && end2[1]) step = strtol(end2 + 1, NULL, 10);
+            if (*end2) {
+                if (end2[0] != '.' || end2[1] != '.' || !end2[2]) {
+                    xfree(text);
+                    return 0;
+                }
+                char *step_end = NULL;
+                errno = 0;
+                step = strtol(end2 + 2, &step_end, 10);
+                if (errno == ERANGE || step_end == end2 + 2 || *step_end) {
+                    xfree(text);
+                    return 0;
+                }
+            }
+            if (step == LONG_MIN) {
+                xfree(text);
+                return 0;
+            }
             if (step < 0) step = -step;
             if (step == 0) step = 1;
             if (a <= b) {
@@ -533,7 +555,7 @@ static int brace_alts(const char *body, size_t len, strvec *out) {
                     char buf[32];
                     snprintf(buf, sizeof(buf), "%ld", v);
                     sv_push(out, buf);
-                    if (out->count > 100000 || v > b - step) break;
+                    if (out->count > 100000 || v >= b || v > LONG_MAX - step) break;
                     v += step;
                 }
             } else {
@@ -541,7 +563,7 @@ static int brace_alts(const char *body, size_t len, strvec *out) {
                     char buf[32];
                     snprintf(buf, sizeof(buf), "%ld", v);
                     sv_push(out, buf);
-                    if (out->count > 100000 || v < b + step) break;
+                    if (out->count > 100000 || v <= b || v < LONG_MIN + step) break;
                     v -= step;
                 }
             }
@@ -552,20 +574,26 @@ static int brace_alts(const char *body, size_t len, strvec *out) {
             long step = 1;
             if (len > 6) {
                 step = strtol(text + 6, NULL, 10);
+                if (step == LONG_MIN) {
+                    xfree(text);
+                    return 0;
+                }
                 if (step < 0) step = -step;
                 if (step == 0) step = 1;
             }
             if (c1 <= c2) {
-                for (int c = c1; c <= c2; c += (int)step) {
+                for (long c = c1; c <= c2;) {
                     char buf[2] = {(char)c, 0};
                     sv_push(out, buf);
-                    if (out->count > 100000) break;
+                    if (out->count > 100000 || c >= c2 || c > LONG_MAX - step) break;
+                    c += step;
                 }
             } else {
-                for (int c = c1; c >= c2; c -= (int)step) {
+                for (long c = c1; c >= c2;) {
                     char buf[2] = {(char)c, 0};
                     sv_push(out, buf);
-                    if (out->count > 100000) break;
+                    if (out->count > 100000 || c <= c2 || c < LONG_MIN + step) break;
+                    c -= step;
                 }
             }
             ok = out->count > 0;
@@ -909,13 +937,19 @@ token *lex_line(const char *line, char **errmsg) {
             size_t save = L.i;
             int fd = -1;
             if (isdigit(c)) {
-                int val = 0;
+                unsigned val = 0;
                 while (isdigit(peek(&L))) {
-                    val = val * 10 + (peek(&L) - '0');
+                    unsigned digit = (unsigned)(peek(&L) - '0');
+                    if (val > ((unsigned)INT_MAX - digit) / 10u) {
+                        set_err(&L, "file descriptor number is too large");
+                        break;
+                    }
+                    val = val * 10u + digit;
                     L.i++;
                 }
+                if (L.err) break;
                 if (peek(&L) != '<' && peek(&L) != '>') L.i = save; /* plain word */
-                else fd = val;
+                else fd = (int)val;
             }
             if (peek(&L) == '<' || peek(&L) == '>') {
                 token *tk = token_new(T_REDIR);
@@ -956,12 +990,17 @@ token *lex_line(const char *line, char **errmsg) {
                             tk->target_fd = -1;
                             L.i++;
                         } else {
-                            int v = 0;
+                            unsigned v = 0;
                             while (isdigit(peek(&L))) {
-                                v = v * 10 + (peek(&L) - '0');
+                                unsigned digit = (unsigned)(peek(&L) - '0');
+                                if (v > ((unsigned)INT_MAX - digit) / 10u) {
+                                    set_err(&L, "file descriptor number is too large");
+                                    break;
+                                }
+                                v = v * 10u + digit;
                                 L.i++;
                             }
-                            tk->target_fd = v;
+                            tk->target_fd = (int)v;
                         }
                     } else {
                         tk->rkind = R_IN;
@@ -978,16 +1017,25 @@ token *lex_line(const char *line, char **errmsg) {
                             tk->target_fd = -1;
                             L.i++;
                         } else {
-                            int v = 0;
+                            unsigned v = 0;
                             while (isdigit(peek(&L))) {
-                                v = v * 10 + (peek(&L) - '0');
+                                unsigned digit = (unsigned)(peek(&L) - '0');
+                                if (v > ((unsigned)INT_MAX - digit) / 10u) {
+                                    set_err(&L, "file descriptor number is too large");
+                                    break;
+                                }
+                                v = v * 10u + digit;
                                 L.i++;
                             }
-                            tk->target_fd = v;
+                            tk->target_fd = (int)v;
                         }
                     } else {
                         tk->rkind = R_OUT;
                     }
+                }
+                if (L.err) {
+                    arc_release((hnd)tk);
+                    break;
                 }
                 EMIT(tk);
                 continue;
