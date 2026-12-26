@@ -2,12 +2,12 @@
 
 \section{安装与卸载}
 
-安装程序是一个约 4.75 MiB 的图形向导（\file{winshell-installer.exe}）。清单声明了 \code{requireAdministrator}，双击即由 UAC 以管理员身份启动；它同时支持 \code{--check}、\code{--install [目录]} 与 \code{--uninstall [目录]} 三种命令行模式（后两者同样要求管理员身份）。安装做八件事：把内嵌的两个 exe 写到安装目录并用 \code{takeown} 加 \code{icacls} 把整树 ACL 收敛为 SYSTEM/管理员完全控制、Users 读取执行（所有者 Administrators）；登记 \code{HKLM\textbackslash SOFTWARE\textbackslash WinShell:InstallDir}；把目录加入系统 \code{PATH}；登记 App Paths（\code{Win+R} 输入 \code{WinShell} 直接可启动）；写 \code{sudoers.txt}；写入 Windows Terminal 的 profile 片段；注册并立即启动以 SYSTEM 运行的计划任务；最后等管道应答。
+安装程序是一个约 5.1 MiB 的图形向导（\file{winshell-installer.exe}）。清单声明了 \code{requireAdministrator}，双击即由 UAC 以管理员身份启动；它同时支持 \code{--check}、\code{--install [目录]} 与 \code{--uninstall [目录]} 三种命令行模式（后两者同样要求管理员身份）。安装会：把内嵌的两个 exe 写到安装目录并用 \code{takeown} 加 \code{icacls} 把整树 ACL 收敛为 SYSTEM/管理员完全控制、Users 读取执行（所有者 Administrators）；登记 \code{HKLM\textbackslash SOFTWARE\textbackslash WinShell:InstallDir}；把目录加入系统 \code{PATH}；登记 App Paths（\code{Win+R} 输入 \code{WinShell} 直接可启动）；写 \code{sudoers.txt}；把卸载器复制到 \code{\%ProgramData\%\textbackslash WinShell\textbackslash winshell-installer.exe} 并在 \code{HKLM\textbackslash SOFTWARE\textbackslash Microsoft\textbackslash Windows\textbackslash CurrentVersion\textbackslash Uninstall\textbackslash WinShell} 登记 Windows 应用列表卸载项（“设置 → 应用”可一键卸载）；写入 Windows Terminal 的 profile 片段；注册并立即启动以 SYSTEM 运行的计划任务；最后等管道应答。
 
 \begin{enumerate}
-  \item 运行 \file{winshell-installer.exe}。第一页“选择安装位置”：目录默认 \wpath{C:\Program Files\WinShell}，可手输或点“恢复默认”；下面列出将要写入的六项（程序文件、系统搜索、访问权限、计划任务、终端集成、卸载信息），再下面是“当前状态”——点“检查状态”才会读取两个 exe、\code{InstallDir}、\code{PATH}、App Paths、Windows Terminal 配置、计划任务与守护进程管道，不点就不猜。
+  \item 运行 \file{winshell-installer.exe}。第一页“选择安装位置”：目录默认 \wpath{C:\Program Files\WinShell}，可手输或点“恢复默认”；下面列出将要写入的六项（程序文件、系统搜索、访问权限、计划任务、终端集成、卸载信息），再下面是“当前状态”——点“检查状态”才会读取两个 exe、\code{InstallDir}、\code{PATH}、App Paths、Windows 应用列表卸载项、Windows Terminal 配置、计划任务与守护进程管道，不点就不猜。
   \item 左侧导航栏底部显示权限：管理员为绿色“管理员权限”，普通权限为红色并出现“以管理员身份重新启动”（走 UAC 重开一个实例）；普通权限下“安装”“卸载”保持禁用。
-  \item 点“安装”。界面切到执行页：按钮锁死、显示进度环与已用秒数，工作线程按步执行。完成后进入结果页：成功与失败计数、全部失败步骤及原因、“接下来”三条指引（终端输入 \code{winshell}、\code{Win+R} 输入 \code{WinShell}、Windows Terminal 配置文件列表选择 WinShell），以及“步骤输出”面板（最近 400 行，满溢时提示总行数，“复制全部”取完整文本）。有失败时主按钮变“重试”。“卸载”要先点一次变成“确认卸载”，再点才执行，避免误触；卸载会停守护进程、删计划任务、\code{PATH}、App Paths、终端配置、注册表与程序文件，保留 \code{\%ProgramData\%\textbackslash WinShell} 里的 \code{sudoers.txt} 与 \code{audit.log}。
+  \item 点“安装”。界面切到执行页：按钮锁死、显示进度环与已用秒数，工作线程按步执行。完成后进入结果页：成功与失败计数、全部失败步骤及原因、“接下来”三条指引（终端输入 \code{winshell}、\code{Win+R} 输入 \code{WinShell}、Windows Terminal 配置文件列表选择 WinShell），以及“步骤输出”面板（最近 400 行，满溢时提示总行数，“复制全部”取完整文本）。有失败时主按钮变“重试”。“卸载”要先点一次变成“确认卸载”，再点才执行，避免误触；也可以在 Windows“设置 → 应用 → 已安装的应用”里找到 WinShell 点“卸载”，由 UAC 启动 \code{\%ProgramData\%\textbackslash WinShell\textbackslash winshell-installer.exe --uninstall} 完成同样的清理。卸载会停守护进程、删计划任务、\code{PATH}、App Paths、应用列表卸载项、终端配置、注册表与程序文件，保留 \code{\%ProgramData\%\textbackslash WinShell} 里的 \code{sudoers.txt}、\code{audit.log} 与卸载器副本（卸载器自身正在运行，Windows 不允许删除正在执行的 exe；下次安装会原地覆盖它）。
 \end{enumerate}
 
 安装器里的两个 exe 是编译期用 \code{include\_bytes!} 嵌进去的，因此下载一个 \file{setup.exe} 就够了，不需要旁边再放 \file{build} 目录；重打安装包前必须先重编主程序，否则装出去的还是旧载荷。
@@ -20,7 +20,7 @@
 winshell-installer.exe --check
 \end{shellcode}
 
-它逐项输出 \code{[ok]} 或 \code{[--]}，共九项：两个 exe 是否就位、注册表 \code{InstallDir}、系统 \code{PATH}、App Paths、Windows Terminal 配置、计划任务 \code{WinShell\textbackslash ElevationDaemon}、守护进程管道，以及当前账户与 SID。命令行模式把输出按 UTF-8 写出，系统工具（\code{icacls}、\code{schtasks}、\code{whoami}）的输出按 OEM 代码页解码，中文 Windows 不再出现乱码。
+它逐项输出 \code{[ok]} 或 \code{[--]}，共十项：两个 exe 是否就位、注册表 \code{InstallDir}、系统 \code{PATH}、App Paths、Windows 应用列表卸载项（含 \code{\%ProgramData\%} 卸载器副本）、Windows Terminal 配置、计划任务 \code{WinShell\textbackslash ElevationDaemon}、守护进程管道，以及当前账户与 SID。命令行模式把输出按 UTF-8 写出，系统工具（\code{icacls}、\code{schtasks}、\code{whoami}）的输出按 OEM 代码页解码，中文 Windows 不再出现乱码。
 
 \notebox{\textbf{为什么要有计划任务}：Windows 没有 \code{setuid}，普通进程无法“临时变成管理员”。安装程序注册一个“登录 15 秒后以 SYSTEM 身份启动 \file{winshelld.exe}”的计划任务，\code{sudo} 才有地方递交请求。任务由系统调度，不依赖用户手动开服务；SYSTEM 守护进程由 Task Scheduler 放在会话 0，服务所有本地交互会话。}
 
@@ -88,7 +88,7 @@ TAB 补全覆盖四类对象。命令位置（行首、\code{|}/\code{;}/\code{\
 \code{winshell script.sh [参数...]} & 执行脚本；脚本内 \code{\$1} 起为参数，\code{\$0} 为脚本路径 \\
 \code{winshell -x script.sh} & 同上，但每执行一步打印轨迹（变量展开结果、分派到的命令） \\
 \code{winshell -i} & 强制交互语义（展开 \code{alias}、打印提示符） \\
-\code{winshell --version} & 打印 \code{winshell 1.2.1 (Linux-compatible shell for Windows)} \\
+\code{winshell --version} & 打印 \code{winshell 1.3.0 (Linux-compatible shell for Windows)} \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -262,7 +262,7 @@ summary: 3 lines, home is /c/Users/me
 
 \section{中文帮助系统}
 
-\code{help} 与 \code{man} 由同一张表驱动，共 156 条（107 个 applet、48 个内建，另含 \code{winshell} 交互与行编辑总览页），每条包含名称、用法、说明、选项、与 Linux 的差异、参见。
+\code{help} 与 \code{man} 由同一张表驱动，共 160 条（111 个 applet、48 个内建，另含 \code{winshell} 交互与行编辑总览页），每条包含名称、用法、说明、选项、与 Linux 的差异、参见。
 
 \begin{shellcode}
 help                 # 按“内建 / 外部命令”分组，列出全部命令的中文摘要
@@ -283,7 +283,7 @@ man --verify         # 自检：数量、缺页、重名
 \hspace*{1em}不带参数时列出当前目录内容；终端下按窗口宽度分多列，重定向时分每行一个。
 \end{quote}
 
-\code{man --verify} 输出 \code{man: 手册覆盖 156 条命令（applet 107 + 内建 48），无重复}，并作为用例 \code{MAN-007/008} 参与回归——新增命令忘了写手册页，测试会直接失败。
+\code{man --verify} 输出 \code{man: 手册覆盖 160 条命令（applet 111 + 内建 48），无重复}，并作为用例 \code{MAN-007/008} 参与回归——新增命令忘了写手册页，测试会直接失败。
 
 \section{sudo 与 su：提权}
 

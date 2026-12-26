@@ -71,17 +71,17 @@
 \file{core/exec.c} & 执行 & 内建与 applet 分派、外部进程、重定向落地、管道搭建、作业与回收 \\
 \file{core/procsub.c} & 进程替换 & 每进程单实例命名管道、连接等待线程、Job Object 超时终止与作用域清理 \\
 \file{core/builtins.c} & 内建 & 48 个内建的注册表与实现（\code{sudo} 与 \code{su} 另见 \file{sudo.c}） \\
-\file{core/registry.c} & 命令表 & 107 个 applet 的名称、入口、分类、摘要 \\
+\file{core/registry.c} & 命令表 & 111 个 applet 的名称、入口、分类、摘要 \\
 \file{core/helpers.c} & 小工具 & 行切分、按行读取、数值解析等共用片段 \\
 \file{core/regex.c} & 正则 & POSIX ERE 回溯引擎：分组、反向引用、字符类、区间量词 \\
 \file{core/ident.c} & 身份 & SID 到 uid/gid 的单项映射、\code{umask} 落地 \\
 \file{core/complete.c} & 补全 & 交互式 TAB 补全：命令/变量/路径候选、引号与空格 token 切分、最长公共前缀 \\
-\file{core/man.c} & 文档 & 156 条中文手册页；\code{help} 与 \code{man} 共用同一张表 \\
+\file{core/man.c} & 文档 & 160 条中文手册页；\code{help} 与 \code{man} 共用同一张表 \\
 \file{core/sudo.c} & 提权客户端 & 读密码并擦除、令牌缓存、构造请求 \\
 \file{core/elevate.c} & 管道客户端 & 连接守护进程、校验服务端身份、请求应答 \\
 \file{wire/wire.c} & 协议 & 帧编解码，客户端与守护进程共用一份实现 \\
 \file{daemon/winshelld.c} & 守护进程 & 管道服务、认证、会话、起子进程、审计、失败锁定 \\
-\file{applets/*.c} & 命令 & 12 个文件按领域分组：文件系统、文本、二进制、摘要、进程、杂项、关于与娱乐 \\
+\file{applets/*.c} & 命令 & 13 个文件按领域分组：文件系统、文本、二进制、摘要、进程、杂项、关于与娱乐、小游戏 \\
 \bottomrule
 \end{longtable}
 

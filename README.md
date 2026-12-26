@@ -3,7 +3,7 @@
 <h1 align="center">WinShell</h1>
 
 <p align="center"><b>把 GNU/Linux 的命令行，搬进 Windows。</b><br>
-107 个命令（含 about / fortune / cowsay） · 真正的管道与重定向 · 可用的 sudo / su · 一个 exe 装完</p>
+111 个命令（含 about / fortune / cowsay / 4 个趣味小游戏） · 真正的管道与重定向 · 可用的 sudo / su · 一个 exe 装完</p>
 
 <p align="center">
 <a href="https://github.com/yunfan007/winshell/releases/latest"><img src="https://img.shields.io/github/v/release/yunfan007/winshell?style=flat-square&color=2ea3a3" alt="release"></a>
@@ -32,7 +32,7 @@ WinShell 走第三条路：**原生 Win32 进程，自己实现 shell 的解析�
 
 ## 30 秒上手
 
-1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.2.1-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
+1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.0-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
 2. 打开一个新终端，输入 `winshell`；也可以在 `Win+R` 里输入 `WinShell`，或在 Windows Terminal 的配置文件列表里选择 WinShell；
 3. 试试这些：
 
@@ -46,22 +46,28 @@ echo "files: $(ls -1 | wc -l), sum: $((3 * 7))"
 # 真正可用的 sudo：输入当前 Windows 账户的密码
 sudo net session
 
-# 中文手册，156 条，按命令查
+# 中文手册，160 条，按命令查
 man sed
 
 # 来点娱乐：随机短句配 ASCII 小牛；about 查看版本、作者与协议
 fortune | cowsay
 about
+
+# 四个小游戏：猜数字、石头剪刀布、井字棋、扫雷（都支持 -s 种子复现）
+guess 100
+rps 石头
+tictactoe
+minesweeper -r 6 -c 6 -m 5
 ```
 
-安装器会把 `winshell.exe` 与提权守护进程 `winshelld.exe` 放进 `Program Files` 下的安装目录（默认 `C:\Program Files\WinShell`），自动加入系统 PATH、登记 App Paths（任意管理员的 `Win+R` 输入 `WinShell` 都能启动）、写入 Windows Terminal 配置片段，并注册一个以 `SYSTEM` 运行的计划任务；只有 `sudo` / `su` 真正需要提权时才会用到它。
+安装器会把 `winshell.exe` 与提权守护进程 `winshelld.exe` 放进 `Program Files` 下的安装目录（默认 `C:\Program Files\WinShell`），自动加入系统 PATH、登记 App Paths（任意管理员的 `Win+R` 输入 `WinShell` 都能启动）、写入 Windows Terminal 配置片段，并注册一个以 `SYSTEM` 运行的计划任务；同时把卸载器复制到 `%ProgramData%\WinShell\winshell-installer.exe` 并登记到 Windows「设置 → 应用 → 已安装的应用」，点“卸载”即可走 UAC 一键卸载。只有 `sudo` / `su` 真正需要提权时才会用到计划任务。
 
 ## 它能做什么
 
 | 能力 | 说明 |
 |---|---|
-| **107 个命令** | 覆盖文件与目录、文本处理、进程与系统、校验与编码、终端控制、关于与娱乐等；清单见 `help` 或说明书第 6 章 |
-| **关于与彩蛋** | `about` 打印版本、作者、协议、仓库与实时的命令数量；`fortune` 随机打印内置中英文短句（`-i` 指定编号、`-l` 列出全部）；`cowsay` 把文字或标准输入放进对话气泡，按 UTF-8 显示宽度自动折行（`fortune \| cowsay` 一键组合） |
+| **111 个命令** | 覆盖文件与目录、文本处理、进程与系统、校验与编码、终端控制、关于与娱乐等；清单见 `help` 或说明书第 6 章 |
+| **关于、彩蛋与小游戏** | `about` 打印版本、作者、协议、仓库与实时的命令数量；`fortune` 随机打印内置中英文短句（`-i` 指定编号、`-l` 列出全部）；`cowsay` 把文字或标准输入放进对话气泡，按 UTF-8 显示宽度自动折行（`fortune \| cowsay` 一键组合）；`guess`（猜数字）、`rps`（石头剪刀布）、`tictactoe`（井字棋）、`minesweeper`（扫雷）是四个纯内置小游戏，支持 `-s 种子` 复现，不联网、不读写文件 |
 | **48 个内建** | `cd` `export` `declare` `readonly` `read` `test` `eval` `source` `jobs` 等，语义按 POSIX，清单用 `help` 查看 |
 | **完整语法** | 引号与转义、`${v:-x}` 系列、`$(...)`、`$((...))`、`<<` / `<<-` / `<<<`、`&&` `\|\|`、`if` `for` `while` `case`、函数与 `local`、变量属性（`declare`/`typeset`/`readonly`、`-i` 整数/算术、`-l`/`-u` 大小写、`-t` trace、`-a` 索引数组、`-A` 关联数组、只读、导出与 nameref 引用、`+n/+x/+i/+l/+u/+t` 清除与解除引用属性、`+a/+A` 数组属性清除规则、`declare -f/-F` 函数查看、`export -n` 取消导出、数组基名标量取 `a[0]`）、完整数组语义（`declare/local -a/-A arr=(...)`、显式下标复合赋值 `a=([2]=two [5]=five)` 与自动下标混合、动态下标 / 算术下标、`${!a[@]}` 键枚举、`${a[idx]:=v}` 默认赋值、nameref 数组、关联数组字符串键 `m[k]=v` / `m=([key]=value)` / 键枚举 / 按值查询、空数组基元数据 `declare -a e=()` 与局部数组帧恢复）
 | **文本处理** | `grep` / `sed` / `awk` / `sort` / `cut` / `tr` / `find` / `xargs` 常用选项齐全；`awk` 支持字段、模式、`BEGIN`/`END`、数组、`getline`、输出重定向与自定义函数，以及 `-f/-e`、`ARGV/ARGC`、`ENVIRON`、`system()`、`nextfile`、单字符/段落/多字符与正则 `RS`、`RT`、`sprintf()`、`match()`（含第三参数数组、`RSTART`/`RLENGTH`）、`rand()`/`srand()`、`atan2()` 与 `SUBSEP` 多维下标 |
@@ -148,7 +154,7 @@ cd source
 # 主程序与守护进程 -> build\winshell.exe, build\winshelld.exe
 pwsh -NoProfile -File .\build.ps1
 
-# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.2.1-setup.exe
+# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.0-setup.exe
 pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 
 # 或直接调 cargo（源码路径须为纯 ASCII；中文路径下请用上面的 build-menu.ps1，
@@ -156,7 +162,7 @@ pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 cd installer
 cargo build --release --locked
 
-# 说明书 -> build\winshell-manual-1.2.1.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
+# 说明书 -> build\winshell-manual-1.3.0.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
 # 手动编译时至少要跑两遍；若日志仍提示 Rerun，再补一遍
 cd ..\tex\manual
 xelatex -interaction=nonstopmode winshell-manual.tex
@@ -171,7 +177,7 @@ xelatex -interaction=nonstopmode winshell-manual.tex
 README.md       项目门面
 LICENSE.md      DOCA 1.0 许可协议
 source/         源码、LaTeX、Lean 证明、构建脚本
-  src/          入口、core/、applets/（107 个命令）
+  src/          入口、core/、applets/（111 个命令）
   include/      公共头文件
   installer/    Rust + egui 安装向导
   assets/       图标、资源脚本
@@ -199,14 +205,14 @@ build/          最新安装包与 PDF
 - Windows 没有 POSIX 权限位与 ACL 之外的 `chmod` 语义，模式位只落地只读位；
 - `fmt` 的断行是代价最优算法，极端宽度下与 GNU 的贪心结果不同；
 - 图形安装器的界面路径、真实控制台的方向键与窗口缩放只能人工验证；
-- `about`、`fortune`、`cowsay` 是 WinShell 自带的元信息与娱乐命令，不属于 GNU coreutils：`about` 不联网，`fortune` 只读内置的 36 条短句（不读外部数据库），`cowsay` 只支持经典小牛气泡（`-n`、`-W 列宽`），不支持经典 `cowsay` 的 `-f` 等角色表情选项与 `COWPATH` 牛文件。
+- `about`、`fortune`、`cowsay` 与 `guess`、`rps`、`tictactoe`、`minesweeper` 是 WinShell 自带的元信息、娱乐命令与小游戏，不属于 GNU coreutils：`about` 不联网，`fortune` 只读内置的 36 条短句（不读外部数据库），`cowsay` 只支持经典小牛气泡（`-n`、`-W 列宽`），不支持经典 `cowsay` 的 `-f` 等角色表情选项与 `COWPATH` 牛文件；四个小游戏只用进程内状态，支持 `-s 种子` 复现，不联网、不读写文件。
 
 这些差异在说明书里逐条写明，不藏在“已知问题”里糊过去。
 
 ## 文档
 
 - 《WinShell 技术说明书》：架构、构建、使用、命令覆盖、内存模型、提权、移植、取舍，[PDF 下载](https://github.com/yunfan007/winshell/releases/latest)，LaTeX 源码在 `source/tex/manual/`；
-- 内置手册：`man <命令>`，共 156 条，`man --verify` 可自检覆盖是否完整。
+- 内置手册：`man <命令>`，共 160 条，`man --verify` 可自检覆盖是否完整。
 
 ## 许可
 

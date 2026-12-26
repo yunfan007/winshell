@@ -2,7 +2,7 @@
 
 \section{覆盖策略}
 
-107 个 applet 按 Linux 使用频率挑选，分三类处理：
+111 个 applet 按 Linux 使用频率挑选，分三类处理：
 
 \begin{enumerate}
   \item \term{完整实现}：语义在 Windows 上可完整表达，逐选项对齐 GNU（\code{ls}、\code{cat}、\code{sort}、\code{find}、\code{sed}、\code{sha256sum} 等）。
@@ -14,7 +14,7 @@
 
 \begin{table}[htbp]
 \centering\small
-\caption{107 个 applet 的分类}
+\caption{111 个 applet 的分类}
 \begin{tabularx}{\linewidth}{@{}l l X@{}}
 \toprule
 \textbf{类别} & \textbf{数量} & \textbf{命令} \\
@@ -27,7 +27,7 @@
 文本整形与胶水 & 6 & \code{xargs paste comm join fmt column} \\
 计算与数值 & 3 & \code{bc factor numfmt} \\
 查找与工具 & 10 & \code{find expr timeout shuf env printenv which whereis sh man} \\
-关于与娱乐 & 3 & \code{about fortune cowsay} \\
+关于与娱乐 & 7 & \code{about fortune cowsay guess rps tictactoe minesweeper} \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -45,6 +45,17 @@
 \end{itemize}
 
 \code{cowsay} 的折行按 UTF-8 粗略显示宽度实现：CJK 全角字符占 2 列、组合记号占 0 列，优先在空格处断开，中文没有空格时在字符边界断开；TAB 展开为 4 个空格，CRLF/CR 统一为 LF，并丢弃末尾换行。合法文本经过多行折行后可以完整还原，不会丢字或截断长词。
+
+第三十一轮新增四个趣味小游戏，集中在 \file{src/applets/games.c}，同样不属于 GNU coreutils：
+
+\begin{itemize}
+  \item \code{guess [-s 种子] [最大值]}：猜 1..最大值（默认 100，2..1000000）的随机整数，提示“太大/太小”，最多 100 次，\code{q} 退出。
+  \item \code{rps [-s 种子] [石头|剪刀|布]}：带出拳参数玩一轮，不带参数进入交互循环并统计胜平负；也接受 \code{rock/paper/scissors} 与 \code{r/p/s}。
+  \item \code{tictactoe [-s 种子]}：3x3 井字棋，玩家 X 先手输入 1--9，电脑 O 会抢三连、堵三连，否则优先中心、随机角或边。
+  \item \code{minesweeper [-s 种子] [-r 行] [-c 列] [-m 雷数]}：默认 8x8、10 雷，行列上限 12；首次翻开后才布雷并保证首格安全，支持 \code{r 行 列} 翻开、\code{f 行 列} 插旗与 BFS 连锁展开。
+\end{itemize}
+
+四个游戏都使用进程内 xorshift64* 随机数，支持 \code{-s/--seed} 固定种子以复现同一局；交互输入优先 \code{ReadConsoleW}，管道/重定向时逐行读取，因此可用管道脚本自动测试。它们不联网、不读写文件，输入错参数返回 2，正常结束按各命令规则返回 0/1，详见各自的 \code{man} 页。
 
 \section{48 个内建}
 
@@ -307,5 +318,13 @@ nameref（\code{declare -n r=目标}）支持引用链最多 32 层、数组下�
 这一轮加入 WinShell 自己的元信息命令与两组经典 Unix 小彩蛋，实现集中在新的 \file{src/applets/fun.c}，不触碰原有命令语义。\code{about} 的内建与外部命令数量通过 \code{builtin_count()} 与 \code{applet_table()} 实时统计，与 \code{help} 输出保持一致；平台架构取自 \code{GetNativeSystemInfo()}，其余版本、作者、DOCA 1.0 协议与仓库地址为编译期常量。\code{fortune} 内置 36 条短句，支持 \code{-i 编号} 与 \code{-l}，编号解析严格限制为正整数并检查溢出，随机选择使用系统滴答、进程 ID 与时间混合的种子，不读写文件。\code{cowsay} 支持参数或标准输入、\code{-n} 不折行与 \code{-W 列宽}（1..1000），按 UTF-8 粗略显示宽度折行（CJK 按 2 列、组合记号按 0 列，优先在空格断行，否则在字符边界断行），统一 CRLF/CR 为 LF、展开 TAB、忽略 NUL，并保留显式空行；无参数且标准输入是控制台时输出内置问候语，管道或重定向输入则照常读取。
 
 验证方面，新建 80 条功能/边界用例全部通过，覆盖 \code{about} 全文与 \code{-s/--short/--help/--version/未知参数}、\code{help}/\code{man}/\code{type} 与 \code{man --verify}（156 条 = applet 107 + 内建 48）、\code{fortune} 列表/指定编号/空白与非法参数/随机输出合法性、\code{cowsay} 精确气泡与牛尾、参数并存、拉丁与中文折行还原、窄宽度、\code{-n}、标准输入、CRLF、空输入、TAB、空行、超长单词、\code{--}、选项错误、与 \code{fortune} 的管道组合、重定向与无参数关闭输入。15 个工作负载在三档 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下共 45 组检查全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, N new, N freed, 0 bad, 0 cyclic}；第二十九轮 71 条差分与 60 组内存、以及更早各轮回归全部保持通过，\code{scripts/verify.ps1 -NoBuild} 通过。已知边界：三者不属于 GNU coreutils；\code{fortune} 不支持经典 fortune 的 \code{-a/-o/-s/-n} 数据库筛选项与外部文件；\code{cowsay} 只支持经典小牛与气泡，不支持 \code{-f/-b/-d/-g/-p/-s/-t/-y} 等角色表情选项与 \code{COWPATH} 牛文件；均已在 \code{man about}、\code{man fortune}、\code{man cowsay} 页写明。
+
+\subsubsection{第三十一轮新增四个小游戏与应用列表卸载项}
+
+这一轮在 \file{src/applets/games.c} 新增四个 WinShell 自带的趣味小游戏，仍注册在同一个 applet 表里，因此 \code{help}、\code{man} 与 TAB 补全自动覆盖：\code{guess} 猜数字（默认 1--100，最多 100 次，可指定 2--1000000 的最大值）、\code{rps} 石头剪刀布（单轮或交互计分，支持中英文与首字母）、\code{tictactoe} 井字棋（玩家 X 先手，电脑 O 优先抢三连、堵三连，其次中心、随机角/边）与 \code{minesweeper} 扫雷（默认 8x8、10 雷，行列 2--12，首次翻开后布雷并排除首格，BFS 连锁展开，支持插旗）。四者共用进程内 xorshift64* 随机数并支持 \code{-s/--seed} 固定种子复现，输入走 \code{ReadConsoleW} 或管道逐行读取，不联网、不读写文件；参数错误返回 2，正常结束按各命令规则返回 0/1。
+
+安装器方面，在 \file{source/installer/src/sys.rs} 增加 \code{HKLM\textbackslash SOFTWARE\textbackslash Microsoft\textbackslash Windows\textbackslash CurrentVersion\textbackslash Uninstall\textbackslash WinShell} 注册表项（\code{DisplayName}、\code{DisplayVersion}、\code{Publisher}、\code{DisplayIcon}、\code{InstallLocation}、\code{UninstallString}、\code{QuietUninstallString}、\code{URLInfoAbout}、\code{HelpLink}、\code{InstallDate}、\code{EstimatedSize}、\code{NoModify}、\code{NoRepair}），安装时把当前安装程序复制到 \code{\%ProgramData\%\textbackslash WinShell\textbackslash winshell-installer.exe}，令卸载命令为 \code{"<ProgramData 卸载器>" --uninstall}。从“设置 → 应用”点卸载会经 UAC 启动该副本，复用 \code{--uninstall} 的完整清理流程（停守护进程、删计划任务、PATH、App Paths、应用列表项、Terminal 配置、注册表与程序文件），并保留 ProgramData 中的 \code{sudoers.txt}、\code{audit.log} 与正在运行的卸载器副本；\code{--check} 增加第 10 项校验卸载器文件与 \code{UninstallString} 是否一致。
+
+验证方面，新增小游戏的功能与边界测试全部通过：\code{guess} 同种子两次输出完全一致、1..10 逐次猜中、q/EOF/满 100 次退出码均为 1、最大值与多余参数越界返回 2；\code{rps} 单轮与交互计分、非法出拳不计数、单独 \code{--} 与帮助输出；\code{tictactoe} 覆盖玩家三连获胜、电脑堵截后获胜、非法输入不计步、EOF/q 退出与通过 shell 管道输入；\code{minesweeper} 覆盖首次翻开安全、9 格 1 雷的连锁展开与获胜（含插旗雷格）、踩雷、已翻开/插旗格保护、坐标越界与非法参数。四个游戏在三档 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下均输出 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, 386--410 new, 等量 freed, 0 bad, 0 cyclic}；\code{man --verify} 覆盖 160 条（applet 111 + 内建 48，另含 winshell 总览页）、\code{scripts/verify.ps1 -NoBuild} 通过。安装器已重新编译为 1.3.0 并核对版本资源；当前开发会话是中等完整性，无法直接拉起声明 \code{requireAdministrator} 的安装器，因此“设置 → 应用”里点击卸载的 UAC 端到端流程仍需在提升后的真实桌面上做人工验收，这里不标已实测。
 
 % ================================================================ 第 7 章

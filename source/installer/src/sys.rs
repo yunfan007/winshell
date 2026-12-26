@@ -38,6 +38,7 @@ pub const TASK_NAME: &str = "WinShell\\ElevationDaemon";
 pub const PIPE_NAME: &str = r"\\.\pipe\winshell-elevate-v1";
 pub const PAYLOAD_SHELL: &str = "winshell.exe";
 pub const PAYLOAD_DAEMON: &str = "winshelld.exe";
+pub const PAYLOAD_UNINSTALLER: &str = "winshell-installer.exe";
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -413,6 +414,8 @@ mod registry {
     const ENVIRONMENT: &str = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
     const APP_KEY: &str = "SOFTWARE\\WinShell";
     const APP_PATHS_KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\winshell.exe";
+    const UNINSTALL_KEY: &str =
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WinShell";
 
     pub fn set_install_dir(dir: &str) -> Result<(), String> {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
@@ -466,6 +469,68 @@ mod registry {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(format!("无法删除 App Paths 注册表项：{error}")),
+        }
+    }
+
+    /// Windows“设置 → 应用 → 已安装的应用”与经典控制面板“程序和功能”都读取
+    /// 这个键。卸载器单独放在 ProgramData\WinShell：卸载时即使删除整个安装
+    /// 目录也不影响正在运行的卸载器，同时不依赖用户下载目录里还留着安装包。
+    pub fn set_uninstall_entry(
+        install_dir: &str,
+        shell_exe: &str,
+        uninstaller_exe: &str,
+        estimated_kb: u32,
+        install_date: &str,
+    ) -> Result<(), String> {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let (key, _) = hklm
+            .create_subkey(UNINSTALL_KEY)
+            .map_err(|e| format!("无法写入应用列表注册表项 HKLM\\{UNINSTALL_KEY}：{e}"))?;
+        let uninstall_string = format!("\"{uninstaller_exe}\" --uninstall");
+        key.set_value("DisplayName", &"WinShell")
+            .map_err(|e| format!("无法写入应用列表 DisplayName：{e}"))?;
+        key.set_value("DisplayVersion", &env!("CARGO_PKG_VERSION"))
+            .map_err(|e| format!("无法写入应用列表 DisplayVersion：{e}"))?;
+        key.set_value("Publisher", &"YunFan")
+            .map_err(|e| format!("无法写入应用列表 Publisher：{e}"))?;
+        key.set_value("DisplayIcon", &format!("\"{shell_exe}\",0"))
+            .map_err(|e| format!("无法写入应用列表 DisplayIcon：{e}"))?;
+        key.set_value("InstallLocation", &install_dir)
+            .map_err(|e| format!("无法写入应用列表 InstallLocation：{e}"))?;
+        key.set_value("UninstallString", &uninstall_string)
+            .map_err(|e| format!("无法写入应用列表 UninstallString：{e}"))?;
+        key.set_value("QuietUninstallString", &uninstall_string)
+            .map_err(|e| format!("无法写入应用列表 QuietUninstallString：{e}"))?;
+        key.set_value("URLInfoAbout", &"https://github.com/yunfan007/winshell")
+            .map_err(|e| format!("无法写入应用列表 URLInfoAbout：{e}"))?;
+        key.set_value("HelpLink", &"https://github.com/yunfan007/winshell")
+            .map_err(|e| format!("无法写入应用列表 HelpLink：{e}"))?;
+        key.set_value("InstallDate", &install_date)
+            .map_err(|e| format!("无法写入应用列表 InstallDate：{e}"))?;
+        key.set_value("EstimatedSize", &estimated_kb)
+            .map_err(|e| format!("无法写入应用列表 EstimatedSize：{e}"))?;
+        key.set_value("NoModify", &1u32)
+            .map_err(|e| format!("无法写入应用列表 NoModify：{e}"))?;
+        key.set_value("NoRepair", &1u32)
+            .map_err(|e| format!("无法写入应用列表 NoRepair：{e}"))
+    }
+
+    pub fn uninstall_string() -> Option<String> {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        hklm.open_subkey(UNINSTALL_KEY)
+            .ok()?
+            .get_value::<String, _>("UninstallString")
+            .ok()
+    }
+
+    pub fn remove_uninstall_entry() -> Result<(), String> {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        match hklm.delete_subkey_all(UNINSTALL_KEY) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "无法删除应用列表注册表项 HKLM\\{UNINSTALL_KEY}：{error}"
+            )),
         }
     }
 
@@ -556,7 +621,8 @@ mod registry {
 
 pub use registry::{
     app_path, delete_app_key, install_dir as registered_install_dir, path_add, path_contains,
-    path_remove, remove_app_path, set_app_path, set_install_dir,
+    path_remove, remove_app_path, remove_uninstall_entry, set_app_path, set_install_dir,
+    set_uninstall_entry, uninstall_string,
 };
 
 #[cfg(test)]

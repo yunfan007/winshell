@@ -470,7 +470,7 @@ impl InstallerApp {
                 item_row(
                     ui,
                     "系统搜索",
-                    "写入系统 PATH 与 App Paths，Win+R 输入 WinShell 即可启动",
+                    "写入系统 PATH 与 App Paths，并登记到 Windows 应用列表",
                 );
                 item_row(
                     ui,
@@ -490,7 +490,7 @@ impl InstallerApp {
                 item_row(
                     ui,
                     "卸载信息",
-                    r"HKLM\SOFTWARE\WinShell 与 sudo 白名单（只写入当前账户）",
+                    r"设置 → 应用可一键卸载；卸载器与 sudo 白名单保留在 ProgramData\WinShell",
                 );
             });
 
@@ -509,7 +509,7 @@ impl InstallerApp {
             .show(ui, |ui| match &self.status {
                 None => {
                     ui.label(
-                        RichText::new("尚未检查。检查会读取注册表、PATH、App Paths、计划任务与守护进程管道，不会修改系统。")
+                        RichText::new("尚未检查。检查会读取注册表、PATH、App Paths、应用列表、计划任务与守护进程管道，不会修改系统。")
                             .font(body(13.0))
                             .color(TEXT2),
                     );
@@ -581,7 +581,7 @@ impl InstallerApp {
             format!("{noun}未完成")
         };
         let subtitle = match (kind, ok) {
-            (JobKind::Uninstall, true) => "程序文件、PATH、App Paths、计划任务与终端配置都已移除。",
+            (JobKind::Uninstall, true) => "程序文件、PATH、App Paths、应用列表、计划任务与终端配置都已移除。",
             (JobKind::Uninstall, false) => "下面列出了失败的具体步骤；修掉原因后按“重试”。",
             (_, true) => "可以立即使用：在终端输入 winshell，或按 Win+R 输入 WinShell。",
             (_, false) => "下面列出了失败的具体步骤；修掉原因后按“重试”。",

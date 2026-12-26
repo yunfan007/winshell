@@ -42,7 +42,7 @@
 
 \subsection{规模与生态}
 
-107 个 applet 覆盖的是高频命令，不是全部（其中 \code{about}、\code{fortune}、\code{cowsay} 是 WinShell 自带的元信息与娱乐命令，不属于 GNU coreutils，均不联网、只使用编译进程序的数据）。GNU 的 coreutils、findutils、procps、diffutils 合起来有三百多个入口，这里做了三分之一强；\code{awk} 提供日常脚本所需的子集（字段、模式、BEGIN/END、数组、常用函数、getline、print/printf 输出重定向到文件或管道、\code{close}、支持递归/局部变量/数组按名传递的自定义函数，以及 \code{-f/-e} 程序源、\code{ARGV/ARGC}、\code{ENVIRON}、\code{system()}、\code{nextfile} 与单字符/段落/多字符/正则 \code{RS}、\code{RT}；另含 \code{sprintf()}、\code{match()}（第三参数数组会填 \code{arr[0]}、捕获组及 \code{arr[i,"start"]}/\code{arr[i,"length"]}）、\code{rand()/srand()}、\code{atan2()} 和按 SUBSEP 拼接的经典多维下标），但不含真正的嵌套数组 \code{a[i][j]}、\code{|} 与 \code{\&} 协进程；\code{perl}、\code{vim}、\code{git} 这类要靠外部程序（\code{PATH} 里的照常能调）。也没有包管理器、插件体系、语法高亮补全、脚本调试器——它是一个 shell，不是一个发行版。
+111 个 applet 覆盖的是高频命令，不是全部（其中 \code{about}、\code{fortune}、\code{cowsay} 与 \code{guess}、\code{rps}、\code{tictactoe}、\code{minesweeper} 是 WinShell 自带的元信息、娱乐命令与小游戏，不属于 GNU coreutils，均不联网、只使用进程内状态与编译进程序的数据）。GNU 的 coreutils、findutils、procps、diffutils 合起来有三百多个入口，这里做了三分之一强；\code{awk} 提供日常脚本所需的子集（字段、模式、BEGIN/END、数组、常用函数、getline、print/printf 输出重定向到文件或管道、\code{close}、支持递归/局部变量/数组按名传递的自定义函数，以及 \code{-f/-e} 程序源、\code{ARGV/ARGC}、\code{ENVIRON}、\code{system()}、\code{nextfile} 与单字符/段落/多字符/正则 \code{RS}、\code{RT}；另含 \code{sprintf()}、\code{match()}（第三参数数组会填 \code{arr[0]}、捕获组及 \code{arr[i,"start"]}/\code{arr[i,"length"]}）、\code{rand()/srand()}、\code{atan2()} 和按 SUBSEP 拼接的经典多维下标），但不含真正的嵌套数组 \code{a[i][j]}、\code{|} 与 \code{\&} 协进程；\code{perl}、\code{vim}、\code{git} 这类要靠外部程序（\code{PATH} 里的照常能调）。也没有包管理器、插件体系、语法高亮补全、脚本调试器——它是一个 shell，不是一个发行版。
 
 \subsection{安全边界}
 

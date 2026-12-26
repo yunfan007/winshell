@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::sys::{PAYLOAD_DAEMON, PAYLOAD_SHELL};
+use crate::sys::{PAYLOAD_DAEMON, PAYLOAD_SHELL, PAYLOAD_UNINSTALLER};
 
 pub static SHELL: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -26,6 +26,29 @@ pub fn write_all(dir: &Path) -> Result<(), String> {
         write_one(&dir.join(name), data)?;
     }
     Ok(())
+}
+
+/// 把当前安装程序复制到数据目录作为卸载器。注册到 Windows 应用列表的
+/// `UninstallString` 指向它；卸载器运行时位于 ProgramData，因此卸载过程
+/// 可以完整删除 Program Files 安装目录，也不会因为用户删掉下载目录里的
+/// setup.exe 而失去卸载入口。
+pub fn write_uninstaller(dir: &Path) -> Result<(), String> {
+    let current = std::env::current_exe()
+        .map_err(|e| format!("无法定位当前安装程序：{e}"))?;
+    let target = dir.join(PAYLOAD_UNINSTALLER);
+    let (Ok(current_canon), Ok(target_canon)) =
+        (std::fs::canonicalize(&current), std::fs::canonicalize(&target))
+    else {
+        let bytes = std::fs::read(&current)
+            .map_err(|e| format!("无法读取当前安装程序 {}：{e}", current.display()))?;
+        return write_one(&target, &bytes);
+    };
+    if current_canon == target_canon {
+        return Ok(());
+    }
+    let bytes = std::fs::read(&current)
+        .map_err(|e| format!("无法读取当前安装程序 {}：{e}", current.display()))?;
+    write_one(&target, &bytes)
 }
 
 fn write_one(to: &Path, data: &[u8]) -> Result<(), String> {

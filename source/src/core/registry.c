@@ -118,6 +118,10 @@ int applet_iconv(int argc, char **argv);
 int applet_about(int argc, char **argv);
 int applet_fortune(int argc, char **argv);
 int applet_cowsay(int argc, char **argv);
+int applet_guess(int argc, char **argv);
+int applet_rps(int argc, char **argv);
+int applet_tictactoe(int argc, char **argv);
+int applet_minesweeper(int argc, char **argv);
 
 static const applet_def g_applets[] = {
     {"man", applet_man, "show the Chinese manual page for a command"},
@@ -236,6 +240,10 @@ static const applet_def g_applets[] = {
     {"about", applet_about, "show information about WinShell"},
     {"fortune", applet_fortune, "print a random quote"},
     {"cowsay", applet_cowsay, "make an ASCII cow say something"},
+    {"guess", applet_guess, "guess a number"},
+    {"rps", applet_rps, "play rock-paper-scissors"},
+    {"tictactoe", applet_tictactoe, "play tic-tac-toe against the computer"},
+    {"minesweeper", applet_minesweeper, "play a small minesweeper game"},
 
     {NULL, NULL, NULL},
 };

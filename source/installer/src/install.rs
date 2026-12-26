@@ -18,7 +18,7 @@ use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::sys::{self, PAYLOAD_DAEMON, PAYLOAD_SHELL, TASK_NAME};
+use crate::sys::{self, PAYLOAD_DAEMON, PAYLOAD_SHELL, PAYLOAD_UNINSTALLER, TASK_NAME};
 
 pub type Report = Vec<(bool, String)>;
 
@@ -392,6 +392,43 @@ pub fn install(install_dir: &Path) -> Report {
         return report;
     }
 
+    // 4a. Windows 应用列表（设置 → 应用 → 已安装的应用 / 控制面板程序和功能）：
+    //     卸载器复制到 ProgramData\WinShell，用户从应用列表点“卸载”即可运行
+    //     `winshell-installer.exe --uninstall`，不依赖原下载目录里的安装包。
+    let listed = (|| -> Result<PathBuf, String> {
+        crate::payload::write_uninstaller(&data)?;
+        sys::secure_system_tree(&data)?;
+        let uninstaller = data.join(PAYLOAD_UNINSTALLER);
+        let uninstaller_text = uninstaller.to_string_lossy().into_owned();
+        let total_bytes: u64 = [shell_exe.clone(), install_dir.join(PAYLOAD_DAEMON), uninstaller.clone()]
+            .iter()
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .sum();
+        let estimated_kb = ((total_bytes + 1023) / 1024).min(u32::MAX as u64) as u32;
+        let (year, month, day, _, _, _) = local_parts(0);
+        let install_date = format!("{year:04}{month:02}{day:02}");
+        sys::set_uninstall_entry(
+            &dir_text,
+            &shell_text,
+            &uninstaller_text,
+            estimated_kb,
+            &install_date,
+        )?;
+        Ok(uninstaller)
+    })();
+    step(
+        &mut report,
+        listed.is_ok(),
+        match &listed {
+            Ok(uninstaller) => format!(
+                "已注册到 Windows 应用列表：设置 → 应用可一键卸载（{}）",
+                uninstaller.display()
+            ),
+            Err(e) => e.clone(),
+        },
+    );
+
     // 4b. Windows Terminal（Win11）的 profile 片段：标签页下拉列表里多出
     //     “WinShell”，点开就是一个跑 winshell.exe 的终端标签。
     let terminal = install_terminal_fragment(&shell_exe);
@@ -502,6 +539,16 @@ pub fn uninstall(install_dir: &Path) -> Report {
         removed_app_path.is_ok(),
         match &removed_app_path {
             Ok(()) => "已删除 App Paths 注册表项".to_string(),
+            Err(e) => e.clone(),
+        },
+    );
+
+    let removed_listing = sys::remove_uninstall_entry();
+    step(
+        &mut report,
+        removed_listing.is_ok(),
+        match &removed_listing {
+            Ok(()) => "已从 Windows 应用列表移除 WinShell".to_string(),
             Err(e) => e.clone(),
         },
     );
@@ -623,6 +670,22 @@ pub fn status(install_dir: &Path) -> Report {
         &mut report,
         terminal_ok,
         format!("Windows Terminal 配置（WinShell）：{}", yes_no(terminal_ok)),
+    );
+    let uninstaller = data_dir().ok().map(|dir| dir.join(PAYLOAD_UNINSTALLER));
+    let expected_uninstall = uninstaller
+        .as_ref()
+        .map(|path| format!("\"{}\" --uninstall", path.to_string_lossy()));
+    let registered_uninstall = sys::uninstall_string();
+    let listed_ok = uninstaller.as_ref().is_some_and(|path| path.is_file())
+        && registered_uninstall.is_some()
+        && registered_uninstall == expected_uninstall;
+    step(
+        &mut report,
+        listed_ok,
+        match &registered_uninstall {
+            Some(value) => format!("Windows 应用列表卸载项：{value}"),
+            None => "Windows 应用列表卸载项未登记".to_string(),
+        },
     );
     let task = sys::run("schtasks", &["/Query", "/TN", TASK_NAME]);
     step(
