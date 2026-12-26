@@ -32,7 +32,7 @@ WinShell 走第三条路：**原生 Win32 进程，自己实现 shell 的解析�
 
 ## 30 秒上手
 
-1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.1-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
+1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.2-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
 2. 打开一个新终端，输入 `winshell`；也可以在 `Win+R` 里输入 `WinShell`，或在 Windows Terminal 的配置文件列表里选择 WinShell；
 3. 试试这些：
 
@@ -154,7 +154,7 @@ cd source
 # 主程序与守护进程 -> build\winshell.exe, build\winshelld.exe
 pwsh -NoProfile -File .\build.ps1
 
-# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.1-setup.exe
+# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.2-setup.exe
 pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 
 # 或直接调 cargo（源码路径须为纯 ASCII；中文路径下请用上面的 build-menu.ps1，
@@ -162,7 +162,7 @@ pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 cd installer
 cargo build --release --locked
 
-# 说明书 -> build\winshell-manual-1.3.1.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
+# 说明书 -> build\winshell-manual-1.3.2.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
 # 手动编译时至少要跑两遍；若日志仍提示 Rerun，再补一遍
 cd ..\tex\manual
 xelatex -interaction=nonstopmode winshell-manual.tex

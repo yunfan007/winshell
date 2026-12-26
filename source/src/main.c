@@ -856,7 +856,10 @@ static int shell_main(int argc, char **argv) {
                     io_flush(ws_io);
                     break;
                 }
-                char *trimmed = ws_trim(line.data ? line.data : (char *)"");
+                /* 空行时 strbuf 的 data 还是 NULL；ws_trim 会就地写结尾 NUL，
+                 * 不能把只读字符串字面量交给它，否则直接空回车会触发访问违例。 */
+                char empty_line[1] = {0};
+                char *trimmed = ws_trim(line.data ? line.data : empty_line);
                 if (*trimmed) {
                     int dup = (astrvec_count(sh->history) > 0 &&
                                strcmp(astrvec_get(sh->history, astrvec_count(sh->history) - 1),
