@@ -106,12 +106,22 @@ static void game_trim(char *s) {
 static int game_read_line(char *buf, size_t cap) {
     if (!buf || cap == 0) return -1;
     buf[0] = '\0';
+    /* 行内输出是 16 KiB 缓冲的：阻塞读输入前必须先把提示刷到终端，
+     * 否则交互运行时屏幕一片空白，只能盲输。 */
+    if (ws_io) io_flush(ws_io);
     HANDLE h = ws_io ? ws_io->in : GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
     if (GetConsoleMode(h, &mode)) {
+        /* 控制台按行读取需要行输入与回显；shell 的行编辑器之后通常已经恢复，
+         * 但若外部把模式改成原始模式，这里临时补上并在读完后还原。 */
+        DWORD read_mode = mode | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
+        int restore = 0;
+        if (read_mode != mode && SetConsoleMode(h, read_mode)) restore = 1;
         wchar_t wbuf[512];
         DWORD got = 0;
-        if (!ReadConsoleW(h, wbuf, 510, &got, NULL) || got == 0) return -1;
+        BOOL ok = ReadConsoleW(h, wbuf, 510, &got, NULL);
+        if (restore) SetConsoleMode(h, mode);
+        if (!ok || got == 0) return -1;
         char *u = w_to_u8_n(wbuf, (size_t)got);
         if (u) {
             size_t len = strlen(u);
