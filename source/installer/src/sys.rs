@@ -43,6 +43,28 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// `fs::canonicalize` on Windows returns an extended-length path such as
+/// `\\?\C:\ProgramData\WinShell`.  Win32 security APIs accept that form, but
+/// command-line tools such as `takeown.exe` are only guaranteed to understand
+/// ordinary drive-qualified paths.  Always hand those to the system tools so
+/// existing files (notably a SYSTEM-owned `audit.log` from an older install)
+/// are actually processed.
+fn plain_path_text(path: &std::path::Path) -> Result<String, String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("路径包含 Windows 不支持的字符：{}", path.display()))?;
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return Ok(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return Ok(rest.to_string());
+    }
+    if raw.starts_with(r"\\.\") || raw.starts_with(r"\\?\") {
+        return Err(format!("路径不是普通文件系统路径：{}", path.display()));
+    }
+    Ok(raw.to_string())
+}
+
 /// 系统工具（icacls、schtasks、whoami 等）在中文 Windows 上按 OEM 代码页
 /// 输出，直接当 UTF-8 解会变成乱码。先试 UTF-8，失败后按 OEM 代码页转成
 /// UTF-16 再落回 UTF-8；这样英文系统与中文系统都不会出现替换字符。
@@ -265,15 +287,17 @@ pub fn program_files_dir() -> Result<std::path::PathBuf, String> {
 /// 连管理员都被拒绝访问。正确做法：根目录单独授权（不带 /T），再让每个
 /// 子项 `/reset` 重新继承根目录的 ACE。
 pub fn secure_system_tree(path: &std::path::Path) -> Result<(), String> {
-    let text = path
-        .to_str()
-        .ok_or_else(|| format!("路径包含 Windows 不支持的字符：{}", path.display()))?;
+    let plain = plain_path_text(path)?;
+    let text = plain.as_str();
+    let plain_path = std::path::Path::new(text);
     // 旧版本留下的空 DACL 文件可能连管理员都打不开：icacls /setowner 本身
     // 也要受 DACL 检查（WRITE_OWNER），在坏文件上会“拒绝访问”，且所有者
     // 只隐式拥有 WRITE_DAC 而不是 WRITE_OWNER。takeown 会启用
     // SeTakeOwnershipPrivilege 绕过 DACL，把整树所有者直接交给
     // Administrators；之后的 /reset 才写得动每个文件的 DACL。
-    let _ = run("takeown", &["/F", text, "/R", "/A", "/D", "Y"]);
+    // 参数顺序按 takeown 文档的语法（/A 在 /R 之前），避免部分版本把
+    // /A 当成 /R 之后的未知参数而整条命令失败（此前错误又被 `let _` 吞掉）。
+    let takeover = run("takeown", &["/F", text, "/A", "/R", "/D", "Y"]);
     run("icacls", &[text, "/reset", "/T"])?;
     run(
         "icacls",
@@ -286,9 +310,25 @@ pub fn secure_system_tree(path: &std::path::Path) -> Result<(), String> {
             "*S-1-5-32-545:(OI)(CI)RX",
         ],
     )?;
-    reset_descendants(path)?;
+    reset_descendants(plain_path)?;
     run("icacls", &[text, "/verify", "/T"])?;
-    verify_admin_owner(path)
+    if verify_admin_owner(plain_path).is_err() {
+        // Existing files created by the SYSTEM daemon (audit.log) can still be
+        // owned by SYSTEM.  After the ACL reset Administrators has WRITE_OWNER
+        // on the whole tree, so an explicit numeric-SID /setowner is a reliable
+        // fallback even if takeown refused a path or skipped an open file.
+        let _ = run(
+            "icacls",
+            &[text, "/setowner", "*S-1-5-32-544", "/T", "/C"],
+        );
+        if let Err(second_error) = verify_admin_owner(plain_path) {
+            return Err(match takeover {
+                Ok(_) => second_error,
+                Err(takeover_error) => format!("{second_error}；takeown: {takeover_error}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// 让根目录下的每一项重新继承根目录 DACL。对文件执行 `/reset` 会丢掉只属于
@@ -518,3 +558,26 @@ pub use registry::{
     app_path, delete_app_key, install_dir as registered_install_dir, path_add, path_contains,
     path_remove, remove_app_path, set_app_path, set_install_dir,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::plain_path_text;
+    use std::path::Path;
+
+    #[test]
+    fn strips_verbatim_drive_prefix_for_system_tools() {
+        assert_eq!(
+            plain_path_text(Path::new(r"\\?\C:\ProgramData\WinShell")).unwrap(),
+            r"C:\ProgramData\WinShell"
+        );
+        assert_eq!(
+            plain_path_text(Path::new(r"\\?\UNC\server\share\WinShell")).unwrap(),
+            r"\\server\share\WinShell"
+        );
+        assert_eq!(
+            plain_path_text(Path::new(r"C:\Program Files\WinShell")).unwrap(),
+            r"C:\Program Files\WinShell"
+        );
+        assert!(plain_path_text(Path::new(r"\\.\PhysicalDrive0")).is_err());
+    }
+}

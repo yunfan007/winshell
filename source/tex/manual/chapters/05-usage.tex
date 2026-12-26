@@ -12,7 +12,7 @@
 
 安装器里的两个 exe 是编译期用 \code{include\_bytes!} 嵌进去的，因此下载一个 \file{setup.exe} 就够了，不需要旁边再放 \file{build} 目录；重打安装包前必须先重编主程序，否则装出去的还是旧载荷。
 
-\paragraph{旧版安装留下的 ACL 损坏。} 早期版本把 \code{/inheritance:r /T /grant:r ... (OI)(CI)} 写在同一条 \code{icacls} 命令里，子文件会被清空继承又套不上目录继承标志，得到空 DACL：文件不可读，\code{schtasks /Create} 与 \code{sudo} 随之失败。新安装器的顺序是 \code{takeown /F 目录 /R /A /D Y}（绕过空 DACL 把所有者交还 Administrators）→ \code{icacls 目录 /reset /T} → 根目录 \code{/inheritance:r} 加三条显式 ACE（SYSTEM 完全控制、Administrators 完全控制、Users 读取执行）→ 逐个子项 \code{/reset} 重新继承 → \code{/verify /T} 并校验整树所有者为 Administrators。已损坏的机器直接用新版安装包重新“安装”即可原地修复。
+\paragraph{旧版安装留下的 ACL 损坏。} 早期版本把 \code{/inheritance:r /T /grant:r ... (OI)(CI)} 写在同一条 \code{icacls} 命令里，子文件会被清空继承又套不上目录继承标志，得到空 DACL：文件不可读，\code{schtasks /Create} 与 \code{sudo} 随之失败。新安装器的顺序是 \code{takeown /F 目录 /A /R /D Y}（绕过空 DACL 把所有者交还 Administrators）→ \code{icacls 目录 /reset /T} → 根目录 \code{/inheritance:r} 加三条显式 ACE（SYSTEM 完全控制、Administrators 完全控制、Users 读取执行）→ 逐个子项 \code{/reset} 重新继承 → \code{/verify /T} 并校验整树所有者为 Administrators。已损坏的机器直接用新版安装包重新“安装”即可原地修复。
 
 装完后验证（图形界面里点“检查状态”等价）：
 
@@ -88,7 +88,7 @@ TAB 补全覆盖四类对象。命令位置（行首、\code{|}/\code{;}/\code{\
 \code{winshell script.sh [参数...]} & 执行脚本；脚本内 \code{\$1} 起为参数，\code{\$0} 为脚本路径 \\
 \code{winshell -x script.sh} & 同上，但每执行一步打印轨迹（变量展开结果、分派到的命令） \\
 \code{winshell -i} & 强制交互语义（展开 \code{alias}、打印提示符） \\
-\code{winshell --version} & 打印 \code{winshell 1.2.0 (Linux-compatible shell for Windows)} \\
+\code{winshell --version} & 打印 \code{winshell 1.2.1 (Linux-compatible shell for Windows)} \\
 \bottomrule
 \end{tabularx}
 \end{table}

@@ -1,6 +1,6 @@
 [package]
 name = "winshell-installer"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "WinShell installer: copies the binaries, registers PATH, and installs the logon SYSTEM task"
 

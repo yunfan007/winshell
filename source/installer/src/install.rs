@@ -78,8 +78,9 @@ fn prepare_data_dir() -> Result<PathBuf, String> {
         return Err(format!("数据目录解析到了预期位置之外：{}", canonical.display()));
     }
     validate_directory_chain(&canonical)?;
-    sys::secure_system_tree(&canonical)?;
-    external_install_path(&canonical)
+    let external = external_install_path(&canonical)?;
+    sys::secure_system_tree(&external)?;
+    Ok(external)
 }
 
 /// Windows Terminal 在 Win11 上读取 %ProgramData%\Microsoft\Windows Terminal\
@@ -256,8 +257,9 @@ fn prepare_install_dir(install_dir: &Path) -> Result<PathBuf, String> {
         ));
     }
     validate_directory_chain(&canonical)?;
-    sys::secure_system_tree(&canonical)?;
-    external_install_path(&canonical)
+    let external = external_install_path(&canonical)?;
+    sys::secure_system_tree(&external)?;
+    Ok(external)
 }
 
 // 执行完整安装，返回逐步报告。已安装时按“修复安装”处理：覆盖二进制、
