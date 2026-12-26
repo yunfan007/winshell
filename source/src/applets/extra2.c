@@ -187,7 +187,28 @@ static void bc_print(long double v, const bcstate *st) {
         if (exact && st->scale == 0) {
             sb_printf(&b, "%lld", iv);
         } else {
-            sb_printf(&b, "%.*Lf", st->scale, v);
+            /* 不把 long double 交给 CRT 的 %Lf：MinGW/UCRT 上它的 long double
+               ABI 与格式化实现不一致，会把小数输出成 0.000。这里按 scale 手工
+               截断并逐位展开，与 bc 的“向零截断”语义一致。 */
+            long double av = v < 0 ? -v : v;
+            long double t = bc_trunc(av, st->scale);
+            long long whole = (long long)t;
+            if (v < 0) sb_addc(&b, '-');
+            /* GNU bc 对 |x|<1 的小数省略前导 0，输出 .125 而不是 0.125 */
+            if (whole != 0 || st->scale == 0) sb_printf(&b, "%lld", whole);
+            if (st->scale > 0) {
+                sb_addc(&b, '.');
+                long double f = 1;
+                for (int k = 0; k < st->scale; k++) f *= 10;
+                long long frac = (long long)((t - (long double)whole) * f + 0.5L);
+                if (frac < 0) frac = 0;
+                if (frac >= (long long)f) frac = (long long)f - 1;
+                for (int k = st->scale - 1; k >= 0; k--) {
+                    long long div = 1;
+                    for (int j = 0; j < k; j++) div *= 10;
+                    sb_addc(&b, (char)('0' + (frac / div) % 10));
+                }
+            }
         }
     } else {
         bc_put_base(iv, st->obase, &b);
@@ -361,12 +382,63 @@ static char *proc_path(DWORD pid) {
     return result;
 }
 
+/* 读取进程的完整命令行（NtQueryInformationProcess + ProcessCommandLineInformation）。
+   Win8.1 起可用；失败时返回 NULL，让调用者退回进程名/映像路径。 */
+typedef struct {
+    USHORT Length;
+    USHORT MaximumLength;
+    wchar_t *Buffer;
+} ws_ustr;
+typedef LONG(WINAPI *ws_ntqip_fn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+static char *proc_cmdline(DWORD pid) {
+    static ws_ntqip_fn fn = NULL;
+    static int probed = 0;
+    if (!probed) {
+        probed = 1;
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        if (nt) fn = (ws_ntqip_fn)(void *)GetProcAddress(nt, "NtQueryInformationProcess");
+    }
+    if (!fn) return NULL;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return NULL;
+    ULONG size = 4096;
+    char *buf = (char *)xmalloc(size);
+    LONG st = -1;
+    for (;;) {
+        ULONG ret = 0;
+        st = fn(h, 60 /* ProcessCommandLineInformation */, buf, size, &ret);
+        if ((ULONG)st == 0xC0000004UL || (ULONG)st == 0x80000005UL) { /* length mismatch / overflow */
+            size = (ret > size ? ret : size * 2) + 256;
+            buf = (char *)xrealloc(buf, size);
+            continue;
+        }
+        break;
+    }
+    CloseHandle(h);
+    char *result = NULL;
+    if (st >= 0 && size >= sizeof(ws_ustr)) {
+        ws_ustr *u = (ws_ustr *)buf;
+        if (u->Length && u->Buffer) {
+            size_t wlen = u->Length / sizeof(wchar_t);
+            wchar_t *tmp = (wchar_t *)xmalloc((wlen + 1) * sizeof(wchar_t));
+            memcpy(tmp, u->Buffer, wlen * sizeof(wchar_t));
+            tmp[wlen] = 0;
+            result = w_to_u8(tmp);
+            xfree(tmp);
+        }
+    }
+    xfree(buf);
+    return result;
+}
+
 typedef struct {
     const char *pattern;
     regex *re;
     int match_full;
     int exact;
     int list_name;
+    int list_args; /* pgrep -a: 输出 PID 与完整命令行 */
     int terminate;
     int quiet;     /* collect only, print nothing (used by -0 probes) */
     int skip_self;
@@ -389,11 +461,12 @@ static int proc_try_kill(DWORD pid, int sig) {
 static int procmatch_one(DWORD pid, const char *name, void *ctx) {
     procmatch *m = (procmatch *)ctx;
     if (m->skip_self && (int)pid == m->home) return 0;
-    char *path = NULL;
+    char *full = NULL;
     const char *subject = name;
-    if (m->match_full) {
-        path = proc_path(pid);
-        if (path) subject = path;
+    if (m->match_full || m->list_args) {
+        full = proc_cmdline(pid);
+        if (!full) full = proc_path(pid);
+        if (m->match_full && full) subject = full;
     }
     int hit = 0;
     if (m->exact) {
@@ -420,13 +493,15 @@ static int procmatch_one(DWORD pid, const char *name, void *ctx) {
             sb_free(&id);
         } else if (m->quiet) {
             /* nothing to print */
+        } else if (m->list_args) {
+            outf("%lu %s\n", (unsigned long)pid, full ? full : name);
         } else if (m->list_name) {
             outf("%lu %s\n", (unsigned long)pid, name);
         } else {
             outf("%lu\n", (unsigned long)pid);
         }
     }
-    xfree(path);
+    xfree(full);
     return 0;
 }
 
@@ -454,23 +529,22 @@ int applet_pgrep(int argc, char **argv) {
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
-        if (strcmp(a, "-l") == 0) {
-            m.list_name = 1;
-            continue;
+        if (strcmp(a, "--") == 0) {
+            i++;
+            break;
         }
-        if (strcmp(a, "-f") == 0) {
-            m.match_full = 1;
-            continue;
+        if (a[0] != '-' || !a[1]) break;
+        for (const char *p = a + 1; *p; p++) {
+            switch (*p) {
+            case 'l': m.list_name = 1; break;
+            case 'a': m.list_args = 1; break;
+            case 'f': m.match_full = 1; break;
+            case 'x': m.exact = 1; break;
+            default:
+                errf("pgrep: invalid option -- '%c'\n", *p);
+                return 2;
+            }
         }
-        if (strcmp(a, "-x") == 0) {
-            m.exact = 1;
-            continue;
-        }
-        if (a[0] == '-' && a[1]) {
-            errf("pgrep: invalid option -- '%c'\n", a[1]);
-            return 2;
-        }
-        break;
     }
     if (i >= argc) {
         errf("pgrep: no matching criteria specified\n");
@@ -500,6 +574,13 @@ static int kill_common(const char *prog, int argc, char **argv, int exact, int l
         }
         if (strcmp(a, "-0") == 0) {
             m.sig = 0;
+            continue;
+        }
+        if (a[0] == '-' && a[1] && strspn(a + 1, "fx") == strlen(a + 1)) {
+            for (const char *p = a + 1; *p; p++) {
+                if (*p == 'f') m.match_full = 1;
+                else if (*p == 'x') m.exact = 1;
+            }
             continue;
         }
         if (a[0] == '-' && a[1]) {
@@ -680,13 +761,51 @@ static int iconv_convert(UINT from, UINT to, const char *data, size_t len, int l
     return rc;
 }
 
+static int iconv_strip_invalid_utf8(const char *data, size_t len, strbuf *out) {
+    size_t i = 0;
+    int bad = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)data[i];
+        if (c < 0x80) {
+            sb_addc(out, (char)c);
+            i++;
+            continue;
+        }
+        size_t need = 0;
+        if (c >= 0xC2 && c <= 0xDF) need = 1;
+        else if (c >= 0xE0 && c <= 0xEF) need = 2;
+        else if (c >= 0xF0 && c <= 0xF4) need = 3;
+        if (!need || i + need >= len) { bad = 1; i++; continue; }
+        int ok = 1;
+        for (size_t k = 1; k <= need; k++) {
+            unsigned char cc = (unsigned char)data[i + k];
+            if ((cc & 0xC0) != 0x80) { ok = 0; break; }
+        }
+        if (ok) {
+            unsigned char c1 = (unsigned char)data[i + 1];
+            if (c == 0xE0 && c1 < 0xA0) ok = 0;
+            if (c == 0xED && c1 >= 0xA0) ok = 0;
+            if (c == 0xF0 && c1 < 0x90) ok = 0;
+            if (c == 0xF4 && c1 >= 0x90) ok = 0;
+        }
+        if (ok) {
+            sb_add(out, data + i, need + 1);
+            i += need + 1;
+        } else {
+            bad = 1;
+            i++;
+        }
+    }
+    return bad;
+}
+
 /* iconv — 编码转换。
  * 用法：iconv -f 源 -t 目标 [文件...]
  * 要点：支持 UTF-8/UTF-16/ANSI/GBK，未知编码明确报错。
  */
 int applet_iconv(int argc, char **argv) {
     const char *from = NULL, *to = NULL, *file = NULL;
-    int lossy = 0, i = 1;
+    int lossy = 0, ignore = 0, i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
         if (strncmp(a, "-f", 2) == 0) {
@@ -726,6 +845,30 @@ int applet_iconv(int argc, char **argv) {
     }
     if (!from) from = "UTF-8";
     if (i < argc) file = argv[i];
+    /* 处理 //IGNORE 与 //TRANSLIT 后缀 */
+    char frombuf[64], tobuf[64];
+    const char *slash = strstr(to, "//");
+    if (slash) {
+        const char *suf = slash + 2;
+        if (ws_strcasecmp(suf, "IGNORE") == 0) ignore = 1;
+        else if (ws_strcasecmp(suf, "TRANSLIT") == 0) lossy = 1;
+        size_t bl = (size_t)(slash - to);
+        if (bl >= sizeof(tobuf)) bl = sizeof(tobuf) - 1;
+        memcpy(tobuf, to, bl);
+        tobuf[bl] = '\0';
+        to = tobuf;
+    }
+    slash = strstr(from, "//");
+    if (slash) {
+        const char *suf = slash + 2;
+        if (ws_strcasecmp(suf, "IGNORE") == 0) ignore = 1;
+        else if (ws_strcasecmp(suf, "TRANSLIT") == 0) lossy = 1;
+        size_t bl = (size_t)(slash - from);
+        if (bl >= sizeof(frombuf)) bl = sizeof(frombuf) - 1;
+        memcpy(frombuf, from, bl);
+        frombuf[bl] = '\0';
+        from = frombuf;
+    }
     UINT cf, ct;
     if (enc_cp(from, &cf) != 0) {
         errf("iconv: conversion from '%s' is not supported\n", from);
@@ -752,9 +895,27 @@ int applet_iconv(int argc, char **argv) {
     }
     strbuf outb;
     sb_init(&outb);
-    int rc = iconv_convert(cf, ct, in.data ? in.data : "", in.len, lossy, &outb);
+    int rc;
+    int lossy_bad = 0;
+    if ((ignore || lossy) && cf == CP_UTF8) {
+        strbuf clean;
+        sb_init(&clean);
+        int stripped = iconv_strip_invalid_utf8(in.data ? in.data : "", in.len, &clean);
+        /* GNU iconv -c 丢弃非法序列后仍以状态 1 报告“输入不完整/非法”，
+           但输出已转换出的合法部分；//IGNORE 则按 0 返回。 */
+        if (lossy && stripped) lossy_bad = 1;
+        rc = iconv_convert(cf, ct, clean.data ? clean.data : "", clean.len, lossy || ignore, &outb);
+        sb_free(&clean);
+    } else {
+        if (lossy && cf != CP_UTF8) {
+            int probe = MultiByteToWideChar(cf, MB_ERR_INVALID_CHARS, in.data ? in.data : "",
+                                            (int)in.len, NULL, 0);
+            if (probe <= 0) lossy_bad = 1;
+        }
+        rc = iconv_convert(cf, ct, in.data ? in.data : "", in.len, lossy || ignore, &outb);
+    }
     if (rc == 0 && ws_io) io_write(ws_io, 0, outb.data, outb.len);
     sb_free(&outb);
     sb_free(&in);
-    return rc == 0 ? 0 : 1;
+    return rc == 0 && !lossy_bad ? 0 : 1;
 }

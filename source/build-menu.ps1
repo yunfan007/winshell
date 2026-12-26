@@ -1,4 +1,4 @@
-﻿# 说明：这里故意不写 #requires -Version 7.0。双击 .ps1 时 Windows 往往用
+# 说明：这里故意不写 #requires -Version 7.0。双击 .ps1 时 Windows 往往用
 # PowerShell 5.1 启动；#requires 会在任何代码执行前直接拒绝运行，导致看起来
 # “所有组件都编译不了”。参数解析完成后如果发现版本过低，脚本会自己用 pwsh 7
 # 重新启动，这样菜单、-All 和 -Only 在两种启动方式下行为一致。
@@ -78,7 +78,7 @@ $script:DistDir     = '..\build'
 $script:ManualDir   = 'tex\manual'
 $script:InstallerDir = 'installer'
 $script:ProofDir    = 'proof'
-$script:Version     = '1.1.0'
+$script:Version     = '1.2.0'
 $script:Status      = ''
 $script:Results     = @()
 $script:MenuCursor  = 0
@@ -188,14 +188,14 @@ function New-MenuItems {
             Key      = 'installer'
             Number   = '2'
             Title    = '安装包 winshell-<version>-setup.exe'
-            Hint     = 'Rust + egui；内嵌上面两个 exe，仅 release/x64'
+            Hint     = 'GNU Rust + egui；内嵌上面两个 exe，仅 release/x64'
             Selected = $false
         }
         [pscustomobject]@{
             Key      = 'manual'
             Number   = '3'
             Title    = '说明书 winshell-manual.pdf'
-            Hint     = 'XeLaTeX，两遍编译，自动清理 aux/log'
+            Hint     = 'XeLaTeX，自动多遍直到交叉引用稳定，自动清理 aux/log'
             Selected = $false
         }
         [pscustomobject]@{
@@ -424,12 +424,66 @@ function Invoke-ShellBuild {
     return New-StepResult -Name '主程序' -State 'ok' -Detail $outDir
 }
 
+function Get-InstallerTargetDir {
+    <#
+      GNU 工具链的 dlltool / ld 处理不了含中文等非 ASCII 字符的路径（源码放在
+      这样的目录里时，cargo 在默认 target 下会因为 dlltool 无法创建 .lib 而
+      失败）。这里给 cargo 指定一个纯 ASCII 的 target 目录：优先把
+      %LOCALAPPDATA%\WinShell\cargo-target 取 8.3 短路径，短路径仍非 ASCII 时
+      退回 %TEMP%\winshell-cargo-target。源码目录本身留在任意位置都可以。
+    #>
+    if (-not ('WinShellAsciiPath' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class WinShellAsciiPath {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetShortPathNameW(string longPath, StringBuilder shortPath, uint size);
+    public static string Short(string p) {
+        var sb = new StringBuilder(1024);
+        uint n = GetShortPathNameW(p, sb, (uint)sb.Capacity);
+        return n == 0 ? p : sb.ToString(0, (int)n);
+    }
+    public static bool IsAscii(string p) {
+        foreach (char c in p) { if (c > 127) return false; }
+        return true;
+    }
+}
+'@
+    }
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA 'WinShell\cargo-target'),
+        (Join-Path $env:TEMP 'winshell-cargo-target')
+    )
+    foreach ($candidate in $candidates) {
+        try {
+            New-Item -ItemType Directory -Force -Path $candidate > $null
+            $short = [WinShellAsciiPath]::Short($candidate)
+            if ([WinShellAsciiPath]::IsAscii($short)) { return $short }
+            if ([WinShellAsciiPath]::IsAscii($candidate)) { return $candidate }
+        } catch { }
+    }
+    return $candidates[0]
+}
+
 function Invoke-InstallerBuild {
     if (-not (Test-InstallerConfig)) {
         return New-StepResult -Name '安装包' -State 'fail' -Detail '仅支持 release/x64'
     }
     if (-not (Test-CommandExists 'cargo')) {
         return New-StepResult -Name '安装包' -State 'fail' -Detail '未找到 cargo'
+    }
+
+    # 安装器使用 GNU 宿主 Rust 工具链（x86_64-pc-windows-gnu），链接器与资源
+    # 编译器来自 MinGW-w64 GCC；把便携 GCC 的 bin 放进 PATH，保证 cargo 能找
+    # 到 gcc 与 windres，而不再依赖 MSVC / Windows SDK。
+    $gccBin = Join-Path $env:LOCALAPPDATA 'WinShell\toolchains\gcc\mingw64\bin'
+    if (Test-Path -LiteralPath (Join-Path $gccBin 'gcc.exe')) {
+        $env:Path = "$gccBin;$env:Path"
+    }
+    if (-not (Test-CommandExists 'gcc') -or -not (Test-CommandExists 'windres')) {
+        return New-StepResult -Name '安装包' -State 'fail' -Detail '未找到 GCC 工具链（gcc / windres），请安装 MinGW-w64 GCC'
     }
 
     $shellDir = Get-ShellOutputDir
@@ -440,14 +494,28 @@ function Invoke-InstallerBuild {
         }
     }
 
+    # rust-toolchain.toml 指定了 GNU 工具链；确认实际生效的是 windows-gnu，
+    # 避免机器上只剩 MSVC 宿主工具链时给出难懂的链接错误。
+    Push-Location $script:InstallerDir
+    try {
+        $rustcInfo = (& rustc -vV 2>&1 | Out-String)
+    } finally {
+        Pop-Location
+    }
+    if ($rustcInfo -notmatch 'host:\s*x86_64-pc-windows-gnu') {
+        return New-StepResult -Name '安装包' -State 'fail' -Detail '需要 GNU Rust 工具链：rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal'
+    }
+
     $version = Get-InstallerVersion
-    $sourceExe = Join-Path $script:InstallerDir 'target\release\winshell-installer.exe'
+    $targetDir = Get-InstallerTargetDir
+    $sourceExe = Join-Path $targetDir 'release\winshell-installer.exe'
     $distExe = Join-Path $script:DistDir ("winshell-{0}-setup.exe" -f $version)
 
-    Write-Step "安装包 (v$version)"
+    Write-Step "安装包 (v$version, GNU Rust)"
     Write-Host "  -> $distExe" -ForegroundColor DarkGray
 
-    $code = Invoke-Native -FilePath 'cargo' -Arguments @('build', '--release') -WorkingDirectory $script:InstallerDir
+    $env:CARGO_TARGET_DIR = $targetDir
+    $code = Invoke-Native -FilePath 'cargo' -Arguments @('build', '--release', '--locked') -WorkingDirectory $script:InstallerDir
 
     if ($code -ne 0) {
         return New-StepResult -Name '安装包' -State 'fail' -Detail "cargo build 退出码 $code"
@@ -487,7 +555,7 @@ function Invoke-ManualBuild {
     $distPdf = Join-Path $script:DistDir ("winshell-manual-{0}.pdf" -f $version)
     $log = Join-Path $script:ManualDir 'winshell-manual.log'
 
-    Write-Step '说明书 (XeLaTeX × 2)'
+    Write-Step '说明书 (XeLaTeX 自动多遍)'
     Write-Host "  -> $distPdf" -ForegroundColor DarkGray
 
     # 先清掉上一轮 aux/log，避免旧目录或旧引用影响这一轮。
@@ -495,7 +563,9 @@ function Invoke-ManualBuild {
 
     Push-Location $script:ManualDir
     try {
-        for ($pass = 1; $pass -le 2; $pass++) {
+        # 目录与交叉引用可能改变页数（从而再次改变目录页数），两遍不一定稳定；
+        # 最多四遍，第二遍起只要日志不再要求重跑就提前结束。
+        for ($pass = 1; $pass -le 4; $pass++) {
             Write-Host "  第 $pass 遍..." -ForegroundColor DarkGray
             # 不把 stdout 直接重定向到 xelatex 自己的 .log：那会锁住日志文件，
             # xelatex 会报 "I can't write on file winshell-manual.log"。
@@ -510,6 +580,10 @@ function Invoke-ManualBuild {
                     Get-Content -LiteralPath $log -Tail 30 | ForEach-Object { Write-Host $_ }
                 }
                 return New-StepResult -Name '说明书' -State 'fail' -Detail "xelatex 第 $pass 遍退出码 $code"
+            }
+            $joined = ($output | Out-String)
+            if ($pass -ge 2 -and $joined -notmatch 'Rerun to get|Label\(s\) may have changed') {
+                break
             }
         }
     } finally {

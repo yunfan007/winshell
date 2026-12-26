@@ -20,4 +20,9 @@ ws_handle *wh_own(HANDLE h) {
     arc_hooks((hnd)w, wh_dtor, NULL); /* a HANDLE owns nothing else */
     return w;
 }
+ws_handle *wh_retain(ws_handle *w) {
+    if (!w) return NULL;
+    return arc_retain_as(ws_handle, w);
+}
 void wh_release(ws_handle *w) { arc_release(w); }
+HANDLE wh_raw(const ws_handle *w) { return w ? w->raw : NULL; }

@@ -47,7 +47,8 @@ shell 是长期驻留、频繁分配的程序：一行命令会生成 token 链�
 
 \begin{itemize}
   \item \term{对象地址就是句柄}。受管结构把 \code{arc\_hdr} 放在第一个成员，\code{obj->field} 的写法一行都不用改，句柄与对象同址。这避免了“句柄是另一张表里的 id”带来的查表成本与失配风险。
-  \item \term{两条钩子划分所有权}。\code{dtor} 只释放非受管资源（字符串、Win32 句柄），\code{scan} 负责报告出边（兄弟链、子表达式、作业链）；子对象的释放由运行时统一做。职责不重叠，所以不会重复释放，也不会漏。
+  \item \term{统一的基础类型}。除 AST、token、word、重定向、cmd、pipeline、andor、case 项、cmdlist、job 与 shell 之外，运行时对象也全部受管：\code{var}、\code{var\_saved}、\code{shell\_func} 是 ARC 对象，AST 与变量表里的字符串统一为 \code{arc\_str}（\code{astr\_new}/\code{astr\_set}/\code{astr\_append}/\code{astr\_steal}），位置参数与历史记录为存放 \code{arc\_str} 的 \code{arc\_array}（\code{arcarr\_push} 转移引用、\code{arcarr\_get} 借用、\code{arcarr\_take} 取回），取消标志与后台句柄分别走 \code{arc\_flag}（\code{Interlocked*} 原子操作）与 \code{ws\_handle}（\code{wh\_own}/\code{wh\_retain}/\code{wh\_raw}）。代码里不再手写 \code{xstrdup}/\code{xfree}/\code{CloseHandle} 来管理这些拥有型指针。进程替换节点 \code{procsub} 也走 ARC（\code{ARC\_T\_PROCSUB}）：它持有克隆 shell、取消标志、命名管道路径与命令文本等强引用，工作线程另持节点强引用，shell 的作用域链通过 \code{procsub\_scan} 报告 \code{next}/\code{child}/\code{cancel}/\code{path}/\code{cmdtext} 出边，清理时先等线程退出再释放链节点。
+  \item \term{两条钩子划分所有权}。\code{dtor} 释放不参与对象图的资源（变量表、函数表、帧数组以及直接持有的叶子句柄），\code{scan} 报告需要递归释放的出边（兄弟链、子表达式、作业链、数组元素）；两者不重叠，所以不会重复释放，也不会漏。\code{astr\_set} 先构造新串再释放旧串，\code{x=\$x} 与被 \code{realloc} 移动的缓冲区（\code{astr\_append} 记录偏移）都是安全的。
   \item \term{显式栈遍历}。释放一棵 5 万节点的兄弟链时用自建栈而不是递归，不会撑爆 C 栈（默认 1 MB，递归几千层就没了）。
   \item \term{可观测}。\code{WS\_ARC=1} 或任意检测档位下，退出时打印一行：\code{arc: N live, N new, N freed, N bad, N cyclic}。开发期以 \code{live=0, bad=0} 作为每次压力运行的验收条件；发行版默认不打印，避免正常使用时刷屏。
 \end{itemize}
@@ -73,9 +74,13 @@ shell 是长期驻留、频繁分配的程序：一行命令会生成 token 链�
 \midrule
 \code{shell} & \code{job} & 强 & shell 活着时作业必须活着 \\
 \code{job} & \code{shell} & 弱 & 作业不能拖住 shell；升级失败即放弃 \\
-\code{pipeline} & \code{cmd} & 强 & 结构包含关系 \\
+\code{pipeline} & \code{cmd} & 强 & \code{cmds} 数组持有每个命令阶段 \\
 \code{cmd} & 兄弟 \code{cmd} & 强 & 链式持有，由 \code{scan} 报告 \\
-\code{shell} & \code{funcs}/\code{vars} & 值语义 & 不是指针图，走普通释放 \\
+\code{var} & 名字 / 值 & 强 & 两个 \code{arc\_str}，由 \code{scan} 报告 \\
+\code{shell\_func} & 名字 / 函数体 & 强 & 名字为 \code{arc\_str}，函数体为 \code{cmdlist} \\
+\code{shell} & \code{args}/\code{history}/\code{script\_name}/\code{cancel} & 强 & 克隆时复制字符串、按句柄复制高位 fd，标志用 \code{arc\_retain\_as} 共享 \\
+\code{shell} & \code{vars}/\code{aliases}/\code{funcs} & 强条目 & 表中每个元素是 ARC 对象，删表时逐个释放 \\
+\code{job} & \code{proc}/\code{cmdline}/\code{cancel} & 强 & 作业退出与回收时释放，后台线程与 shell 共享取消标志 \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -97,7 +102,7 @@ shell 是长期驻留、频繁分配的程序：一行命令会生成 token 链�
 
 ARC 自检覆盖这些性质：retain/release 配对、弱引用在对象存活期内有效、对象死亡后 \code{arc\_weak\_lock} 返回 \code{NULL}、重复释放被识别且不破坏堆、长兄弟链不爆 C 栈、两节点环被回收、环垃圾持有活对象时不误杀、多轮造环回收零残留。这些检查在开发期运行，不再随发行包分发；发布前最后一轮的三档内存回归为 \code{live=0, bad=0}。
 
-守护进程另有 \code{winshelld --selftest}，覆盖引号、帧格式、会话令牌、常量时间比较与白名单五项，发布前 5/5 通过。
+守护进程另有 \code{winshelld --selftest}，覆盖引号、帧格式、会话令牌、常量时间比较、账户白名单与组白名单六项，发布前 6/6 通过。
 
 静态检查使用 GCC 的 \code{-Wall -Wextra -Wpedantic -Wformat=2 -Wshadow -Wconversion}，并在 release 构建中以 LTO 做跨文件分析；\code{-Config analyze} 另外启用 GCC \code{-fanalyzer} 路径敏感分析。WinLibs GCC 不附带 AddressSanitizer 运行库，因此构建脚本不再提供 ASan 档。
 

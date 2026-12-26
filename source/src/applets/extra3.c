@@ -243,8 +243,8 @@ typedef struct {
     const char *out_path;
     unsigned long long bs, count, skip, seek;
     int have_count;
-    int quiet;
-    int conv_ucase, conv_lcase, conv_swab, conv_sync, conv_noerror;
+    int quiet, noxfer;
+    int conv_ucase, conv_lcase, conv_swab, conv_sync, conv_noerror, notrunc;
 } dd_opts;
 
 /* conv= 的逗号列表：认识 ucase/lcase/swab/sync/noerror/notrunc，其余明确报错 */
@@ -261,9 +261,9 @@ static int dd_conv_list(const char *list, dd_opts *o) {
         else if (strcmp(p, "swab") == 0) o->conv_swab = 1;
         else if (strcmp(p, "sync") == 0) o->conv_sync = 1;
         else if (strcmp(p, "noerror") == 0) o->conv_noerror = 1;
-        else if (strcmp(p, "notrunc") == 0 || strcmp(p, "fsync") == 0 ||
-                 strcmp(p, "fdatasync") == 0) {
-            /* 本实现写出时不截断已有内容，这两个不做额外动作 */
+        else if (strcmp(p, "notrunc") == 0) o->notrunc = 1;
+        else if (strcmp(p, "fsync") == 0 || strcmp(p, "fdatasync") == 0) {
+            /* 每次写完已经直接落到句柄；同步刷盘在关闭文件时由系统完成 */
         } else {
             return -1;
         }
@@ -289,7 +289,15 @@ static int dd_parse(int argc, char **argv, dd_opts *o) {
         } else if (strncmp(a, "seek=", 5) == 0) {
             if (dd_scale(a + 5, &o->seek) != 0) return -1;
         } else if (strncmp(a, "status=", 7) == 0) {
-            if (strcmp(a + 7, "none") == 0) o->quiet = 1;
+            const char *lv = a + 7;
+            if (strcmp(lv, "none") == 0) o->quiet = 1;
+            else if (strcmp(lv, "noxfer") == 0) o->noxfer = 1;
+            else if (strcmp(lv, "progress") == 0) {
+                /* progress 只影响中途刷新的频率；结束时仍打印常规统计 */
+            } else {
+                errf("dd: invalid status level '%s'\n", lv);
+                return -1;
+            }
         } else if (strncmp(a, "conv=", 5) == 0) {
             if (dd_conv_list(a + 5, o) != 0) {
                 errf("dd: invalid conversion: '%s'\n", a + 5);
@@ -346,7 +354,7 @@ int applet_dd(int argc, char **argv) {
         errf("dd: failed to open '%s': %s\n", o.in_path, ws_strerror());
         return 1;
     }
-    if (o.out_path && fs_open_write(o.out_path, 0, &outh) < 0) {
+    if (o.out_path && fs_open_write_flags(o.out_path, 0, o.notrunc, &outh) < 0) {
         errf("dd: failed to open '%s': %s\n", o.out_path, ws_strerror());
         if (in != ws_io->in) fs_close(in);
         return 1;
@@ -382,6 +390,11 @@ int applet_dd(int argc, char **argv) {
                 memset(buf, 0, bsz);
             }
         } else if (!ReadFile(in, buf, (DWORD)bsz, &got, NULL)) {
+            DWORD e = GetLastError();
+            /* 匿名管道/控制台在写端关闭时 ReadFile 返回 FALSE + BROKEN_PIPE，
+               这是干净的 EOF，不是读错误。 */
+            if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF || e == ERROR_NO_DATA) break;
+            ws_seterr_from_win32(e);
             errf("dd: read error: %s\n", ws_strerror());
             rc = 1;
             break;
@@ -421,7 +434,7 @@ int applet_dd(int argc, char **argv) {
     if (!o.quiet) {
         errf("%llu+%llu records in\n", full, partial);
         errf("%llu+%llu records out\n", full, partial);
-        errf("%llu bytes copied\n", total_bytes);
+        if (!o.noxfer) errf("%llu bytes copied\n", total_bytes);
     }
     return rc;
 }
@@ -558,7 +571,8 @@ typedef struct {
     char sep;
     int f1, f2;
     int a1, a2, v1, v2, icase, header;
-    int nocheck; /* --nocheck-order：跳过输入有序性校验 */
+    int check_order; /* --check-order：显式校验输入有序性（GNU 默认不校验） */
+    int auto_out; /* -o auto：按两侧首行字段自动生成输出列表 */
     const char *empty;
     struct {
         int file, field;
@@ -639,13 +653,14 @@ static void join_emit(strvec *a, strvec *b, const join_opts *o, int paired) {
             if ((int)k == o->f1 - 1) continue;
             join_put(&line, &first, sep, a->items[k]);
         }
-        if (paired) {
-            for (size_t k = 0; b && k < b->count; k++) {
-                if ((int)k == o->f2 - 1) continue;
-                join_put(&line, &first, sep, b->items[k]);
-            }
+        /* 未配对行（-a/-v）要输出该文件里除连接字段外的剩余字段；
+           GNU join 不会因为缺少另一侧就只打印连接键。 */
+        for (size_t k = 0; b && k < b->count; k++) {
+            if ((int)k == o->f2 - 1) continue;
+            join_put(&line, &first, sep, b->items[k]);
         }
     }
+    (void)paired;
     outf("%s\n", sb_cstr(&line));
     sb_free(&line);
 }
@@ -715,8 +730,12 @@ static int join_parse(int argc, char **argv, join_opts *o, int *first_operand) {
             o->header = 1;
             continue;
         }
+        if (strcmp(a, "--check-order") == 0) {
+            o->check_order = 1;
+            continue;
+        }
         if (strcmp(a, "--nocheck-order") == 0) {
-            o->nocheck = 1;
+            o->check_order = 0;
             continue;
         }
         for (const char *p = a + 1; *p; p++) {
@@ -785,7 +804,8 @@ static int join_parse(int argc, char **argv, join_opts *o, int *first_operand) {
                     errf("join: option requires an argument -- 'o'\n");
                     return 1;
                 }
-                if (strcmp(arg, "auto") != 0 && join_parse_out(arg, o) < 0) {
+                if (strcmp(arg, "auto") == 0) o->auto_out = 1;
+                else if (join_parse_out(arg, o) < 0) {
                     errf("join: invalid field list: '%s'\n", arg);
                     return 1;
                 }
@@ -802,6 +822,41 @@ static int join_parse(int argc, char **argv, join_opts *o, int *first_operand) {
     }
     *first_operand = i;
     return 0;
+}
+
+/* -o auto：按两个文件第一条数据行的字段数生成默认输出列表
+ * （连接键 + 文件1其余字段 + 文件2其余字段），未配对行缺的字段补空。 */
+static void join_setup_auto(join_opts *o, strvec *lines, size_t start) {
+    strvec f1, f2;
+    sv_init(&f1);
+    sv_init(&f2);
+    size_t n1 = 0, n2 = 0;
+    char sep = o->sep ? o->sep : ' ';
+    if (start < lines[0].count) {
+        join_fields(lines[0].items[start], sep, &f1);
+        n1 = f1.count;
+    }
+    if (start < lines[1].count) {
+        join_fields(lines[1].items[start], sep, &f2);
+        n2 = f2.count;
+    }
+    o->nout = 0;
+    if (o->nout < JOIN_MAX_OUT)
+        o->out[o->nout].file = 1, o->out[o->nout].field = 0, o->nout++; /* 连接键 */
+    for (size_t k = 0; k < n1 && o->nout < JOIN_MAX_OUT; k++) {
+        if ((int)k == o->f1 - 1) continue;
+        o->out[o->nout].file = 1;
+        o->out[o->nout].field = (int)k + 1;
+        o->nout++;
+    }
+    for (size_t k = 0; k < n2 && o->nout < JOIN_MAX_OUT; k++) {
+        if ((int)k == o->f2 - 1) continue;
+        o->out[o->nout].file = 2;
+        o->out[o->nout].field = (int)k + 1;
+        o->nout++;
+    }
+    sv_free(&f1);
+    sv_free(&f2);
 }
 
 /* GNU join 边合并边校验有序性：发现某一行比前一行小就打印
@@ -866,7 +921,8 @@ int applet_join(int argc, char **argv) {
     join_split_lines(blobs[1], &lines[1]);
     xfree(blobs[0]);
     xfree(blobs[1]);
-    size_t start = 0;
+    size_t start = o.header ? 1 : 0;
+    if (o.auto_out) join_setup_auto(&o, lines, start);
     if (o.header) {
         if (lines[0].count && lines[1].count) {
             strvec h1, h2;
@@ -885,26 +941,21 @@ int applet_join(int argc, char **argv) {
             join_emit(use1 ? &h : NULL, use1 ? NULL : &h, &o, 0);
             sv_free(&h);
         }
-        start = 1;
     }
     strvec lf, rf;
     sv_init(&lf);
     sv_init(&rf);
     char *prev_key[2] = {NULL, NULL};
     size_t a = start, b = start;
+    int rc = 0;
 #define JOIN_CHECK(k, idx)                                                                    \
-    (!o.nocheck &&                                                                             \
+    (o.check_order &&                                                                          \
      !join_check_line(lines[k].items[idx], &o, k == 0 ? o.f1 : o.f2, &prev_key[k],             \
                       argv[i + k], (idx) + 1))
     while (a < lines[0].count && b < lines[1].count) {
         if (JOIN_CHECK(0, a) || JOIN_CHECK(1, b)) {
-            xfree(prev_key[0]);
-            xfree(prev_key[1]);
-            sv_free(&lf);
-            sv_free(&rf);
-            sv_free(&lines[0]);
-            sv_free(&lines[1]);
-            return 1;
+            rc = 1;
+            goto join_done;
         }
         join_fields(lines[0].items[a], o.sep ? o.sep : ' ', &lf);
         join_fields(lines[1].items[b], o.sep ? o.sep : ' ', &rf);
@@ -913,9 +964,46 @@ int applet_join(int argc, char **argv) {
         if (!ka || !kb) break;
         int cmp = join_cmp(ka, kb, o.icase);
         if (cmp == 0) {
-            if (!o.v1 && !o.v2) join_emit(&lf, &rf, &o, 1);
-            a++;
-            b++;
+            /* 同键连续行做笛卡尔积：GNU join 对重复键输出所有组合 */
+            char *kac = xstrdup(ka), *kbc = xstrdup(kb);
+            size_t ae = a + 1, be = b + 1;
+            while (ae < lines[0].count) {
+                if (JOIN_CHECK(0, ae)) {
+                    xfree(kac);
+                    xfree(kbc);
+                    rc = 1;
+                    goto join_done;
+                }
+                join_fields(lines[0].items[ae], o.sep ? o.sep : ' ', &lf);
+                const char *k2 = join_key(&lf, o.f1);
+                if (!k2 || join_cmp(kac, k2, o.icase) != 0) break;
+                ae++;
+            }
+            while (be < lines[1].count) {
+                if (JOIN_CHECK(1, be)) {
+                    xfree(kac);
+                    xfree(kbc);
+                    rc = 1;
+                    goto join_done;
+                }
+                join_fields(lines[1].items[be], o.sep ? o.sep : ' ', &rf);
+                const char *k2 = join_key(&rf, o.f2);
+                if (!k2 || join_cmp(kbc, k2, o.icase) != 0) break;
+                be++;
+            }
+            if (!o.v1 && !o.v2) {
+                for (size_t x = a; x < ae; x++) {
+                    join_fields(lines[0].items[x], o.sep ? o.sep : ' ', &lf);
+                    for (size_t y = b; y < be; y++) {
+                        join_fields(lines[1].items[y], o.sep ? o.sep : ' ', &rf);
+                        join_emit(&lf, &rf, &o, 1);
+                    }
+                }
+            }
+            xfree(kac);
+            xfree(kbc);
+            a = ae;
+            b = be;
         } else if (cmp < 0) {
             if (o.a1 || o.v1) join_emit(&lf, NULL, &o, 0);
             a++;
@@ -924,28 +1012,28 @@ int applet_join(int argc, char **argv) {
             b++;
         }
     }
-    int rc = 0;
     for (; a < lines[0].count; a++) {
-        if (!o.nocheck && !join_check_line(lines[0].items[a], &o, o.f1, &prev_key[0],
+        if (o.check_order && !join_check_line(lines[0].items[a], &o, o.f1, &prev_key[0],
                                            argv[i], a + 1)) {
             rc = 1;
-            break;
+            goto join_done;
         }
         if (!(o.a1 || o.v1)) continue;
         join_fields(lines[0].items[a], o.sep ? o.sep : ' ', &lf);
         if (join_key(&lf, o.f1)) join_emit(&lf, NULL, &o, 0);
     }
     for (; rc == 0 && b < lines[1].count; b++) {
-        if (!o.nocheck && !join_check_line(lines[1].items[b], &o, o.f2, &prev_key[1],
+        if (o.check_order && !join_check_line(lines[1].items[b], &o, o.f2, &prev_key[1],
                                            argv[i + 1], b + 1)) {
             rc = 1;
-            break;
+            goto join_done;
         }
         if (!(o.a2 || o.v2)) continue;
         join_fields(lines[1].items[b], o.sep ? o.sep : ' ', &rf);
         if (join_key(&rf, o.f2)) join_emit(NULL, &rf, &o, 0);
     }
 #undef JOIN_CHECK
+join_done:
     xfree(prev_key[0]);
     xfree(prev_key[1]);
     sv_free(&lf);
@@ -1034,7 +1122,15 @@ static unsigned short bsd_sum_of(const char *p, size_t n, unsigned short c) {
     return c;
 }
 
-static int sum_one(const char *path, int show_name) {
+static unsigned int sysv_sum_of(const char *p, size_t n) {
+    unsigned long acc = 0;
+    for (size_t i = 0; i < n; i++) acc += (unsigned char)p[i];
+    unsigned int c = (unsigned int)(acc & 0xffff) + (unsigned int)(acc >> 16);
+    c = (c & 0xffff) + (c >> 16);
+    return c & 0xffff;
+}
+
+static int sum_one(const char *path, int show_name, int sysv) {
     HANDLE h;
     if (fs_open_read(path, &h) < 0) {
         errf("sum: %s: %s\n", path, ws_strerror());
@@ -1050,13 +1146,15 @@ static int sum_one(const char *path, int show_name) {
         return 1;
     }
     size_t n = blob.len;
-    unsigned short c = bsd_sum_of(blob.data, n, 0);
-    unsigned long long blocks = ((unsigned long long)n + 1023) / 1024;
-    if (n == 0) {
-        /* GNU sum -r 两个字段都是 5 宽 */
-        outf("%5u %5llu", 0u, 0ull);
+    if (sysv) {
+        /* GNU sum -s：SysV 16 位折叠校验和，512 字节为一块，字段无补位 */
+        outf("%u %llu", sysv_sum_of(blob.data ? blob.data : "", n),
+             ((unsigned long long)n + 511) / 512);
     } else {
-        outf("%5u %5llu", (unsigned)c, blocks);
+        unsigned short c = bsd_sum_of(blob.data, n, 0);
+        unsigned long long blocks = ((unsigned long long)n + 1023) / 1024;
+        /* GNU sum -r 两个字段分别是 5 位零填充校验和、5 位右对齐块数 */
+        outf("%05u %5llu", (unsigned)c, blocks);
     }
     if (show_name && strcmp(path, "-") != 0) outf(" %s", path);
     out("\n");
@@ -1069,7 +1167,7 @@ static int sum_one(const char *path, int show_name) {
  * 要点：BSD 16 位校验，输出与历史实现一致。
  */
 int applet_sum(int argc, char **argv) {
-    int i = 1;
+    int i = 1, sysv = 0;
     for (; i < argc; i++) {
         if (argv[i][0] != '-' || !argv[i][1]) break;
         if (strcmp(argv[i], "--") == 0) {
@@ -1077,9 +1175,12 @@ int applet_sum(int argc, char **argv) {
             break;
         }
         for (const char *p = argv[i] + 1; *p; p++) {
-            if (*p == 'r' || *p == 's') continue; /* BSD flavour is the only one */
-            errf("sum: invalid option -- '%c'\n", *p);
-            return 1;
+            if (*p == 'r') sysv = 0;
+            else if (*p == 's') sysv = 1;
+            else {
+                errf("sum: invalid option -- '%c'\n", *p);
+                return 1;
+            }
         }
     }
     int status = 0;
@@ -1088,7 +1189,7 @@ int applet_sum(int argc, char **argv) {
     for (; i < argc || !any; i++) {
         const char *path = (i < argc) ? argv[i] : "-";
         any = 1;
-        if (sum_one(path, noperand > 1) != 0) status = 1;
+        if (sum_one(path, noperand > 1, sysv) != 0) status = 1;
         if (i >= argc) break;
     }
     return status;
@@ -1118,57 +1219,58 @@ static void numfmt_grouped(unsigned long long v, int sep) {
     }
 }
 
-static void numfmt_value(unsigned long long v, int iec, char suf, int grouping) {
-    static const char si_u[] = "KMGTPE";
-    static const char iec_u[] = "KMGTPE";
+static void numfmt_render(unsigned long long v, int has_to, int iec, int iec_i, char suf,
+                          int grouping, int padding, char *buf, size_t cap) {
+    static const char units[] = "KMGTPE";
     unsigned long long base = iec ? 1024ULL : 1000ULL;
-    if (grouping || v < base) {
-        if (grouping && numfmt_grouping_sep()) {
-            numfmt_grouped(v, numfmt_grouping_sep());
-            if (suf) outn(&suf, 1);
-            out("\n");
-        } else if (suf) {
-            outf("%llu%c\n", v, suf);
+    char num[96];
+    if (!has_to || grouping || v < base) {
+        char digits[32];
+        snprintf(digits, sizeof(digits), "%llu", v);
+        int sep = grouping ? numfmt_grouping_sep() : 0;
+        size_t di = 0;
+        if (sep) {
+            size_t n = strlen(digits);
+            for (size_t k = 0; k < n && di + 2 < sizeof num; k++) {
+                if (k && (n - k) % 3 == 0) num[di++] = (char)sep;
+                num[di++] = digits[k];
+            }
         } else {
-            outf("%llu\n", v);
+            while (digits[di] && di + 2 < sizeof num) {
+                num[di] = digits[di];
+                di++;
+            }
         }
-        return;
+        if (suf) num[di++] = suf;
+        num[di] = 0;
+    } else {
+        int idx = -1;
+        double scaled = (double)v;
+        while (scaled >= (double)base && idx < 5) {
+            scaled /= (double)base;
+            idx++;
+        }
+        /* GNU numfmt rounds away from zero at the requested precision, and rescales
+           when that rounding reaches the next unit (999950 -> 1.0M) */
+        scaled = ceil(scaled * 10.0) / 10.0;
+        while (scaled >= (double)base && idx < 5) {
+            scaled = ceil(scaled / (double)base * 10.0) / 10.0;
+            idx++;
+        }
+        if (suf) snprintf(num, sizeof num, "%.1f%c%s%c", scaled, units[idx], iec_i ? "i" : "", suf);
+        else snprintf(num, sizeof num, "%.1f%c%s", scaled, units[idx], iec_i ? "i" : "");
     }
-    int idx = -1;
-    double scaled = (double)v;
-    while (scaled >= (double)base && idx < 5) {
-        scaled /= (double)base;
-        idx++;
+    if (padding > 0) snprintf(buf, cap, "%*s", padding, num);
+    else {
+        strncpy(buf, num, cap - 1);
+        buf[cap - 1] = 0;
     }
-    /* GNU numfmt rounds away from zero at the requested precision, and rescales
-       when that rounding reaches the next unit (999950 -> 1.0M) */
-    scaled = ceil(scaled * 10.0) / 10.0;
-    while (scaled >= (double)base && idx < 5) {
-        scaled = ceil(scaled / (double)base * 10.0) / 10.0;
-        idx++;
-    }
-    if (suf) outf("%.1f%c%c\n", scaled, iec ? iec_u[idx] : si_u[idx], suf);
-    else outf("%.1f%c\n", scaled, iec ? iec_u[idx] : si_u[idx]);
 }
 
-/* without --to the number is printed as it is; --from only affects parsing */
-static void numfmt_plain(unsigned long long v, char suf, int grouping) {
-    if (grouping && numfmt_grouping_sep()) {
-        numfmt_grouped(v, numfmt_grouping_sep());
-        if (suf) outn(&suf, 1);
-        out("\n");
-        return;
-    }
-    if (suf) outf("%llu%c\n", v, suf);
-    else outf("%llu\n", v);
-}
-
-static int numfmt_parse(const char *s, int iec, unsigned long long *out) {
+static int numfmt_parse(const char *s, int iec, int iec_i, unsigned long long *out) {
     unsigned long long base = iec ? 1024ULL : 1000ULL;
-    /* GNU 只认大写 KMGTPE：小写 k 与后缀 i 都会被判非法（--from=si/iec 都一样） */
     const char *units = "KMGTPE";
     char *end = NULL;
-    /* --from 允许小数尾数：GNU 按数值乘单位后向零取整（1.5K -> 1500） */
     long double v = strtold(s, &end);
     if (end == s || v < 0) return -1;
     if (*end) {
@@ -1176,20 +1278,55 @@ static int numfmt_parse(const char *s, int iec, unsigned long long *out) {
         if (!u) return -1;
         for (const char *q = units; q <= u; q++) v *= (long double)base;
         end++;
+        if (iec_i && *end == 'i') end++;
         if (*end) return -1;
+    } else if (iec_i) {
+        return -1; /* --from=iec-i 要求输入带 i 后缀 */
     }
     *out = (unsigned long long)v;
     return 0;
 }
 
-/* GNU 把“单位后面还跟着别的字母”单独报成 invalid suffix，退出码统一是 2 */
-static void numfmt_bad(const char *s, int *status) {
+static void numfmt_diag(const char *s) {
     size_t n = strlen(s);
     if (n >= 2 && strchr("KMGTPE", s[n - 2]) && isalpha((unsigned char)s[n - 1]))
         errf("numfmt: invalid suffix in input '%s': '%c'\n", s, s[n - 1]);
     else
         errf("numfmt: invalid number: '%s'\n", s);
+}
+
+/* GNU 把“单位后面还跟着别的字母”单独报成 invalid suffix，退出码统一是 2 */
+static void numfmt_bad(const char *s, int *status) {
+    numfmt_diag(s);
     *status = 2;
+}
+
+static int numfmt_field_hit(const char *spec, int idx) {
+    if (!spec || !*spec) return 0;
+    const char *p = spec;
+    while (*p) {
+        while (*p == ',') p++;
+        if (!*p) break;
+        char *end = NULL;
+        long a = strtol(p, &end, 10);
+        if (end == p) { p++; continue; }
+        long b = a;
+        if (*end == '-') {
+            char *e2 = NULL;
+            b = strtol(end + 1, &e2, 10);
+            if (e2 == end + 1) b = a;
+            end = e2;
+        }
+        if (idx >= a && idx <= b) return 1;
+        p = end;
+        while (*p && *p != ',') p++;
+    }
+    return 0;
+}
+
+static const char *numfmt_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\v' || *p == '\f') p++;
+    return p;
 }
 
 /* numfmt — 数值单位换算。
@@ -1197,28 +1334,33 @@ static void numfmt_bad(const char *s, int *status) {
  * 要点：iec [--from=...] 值
  */
 int applet_numfmt(int argc, char **argv) {
-    int iec = 0, from_iec = 0, grouping = 0, has_to = 0;
+    int iec = 0, iec_i = 0, from_iec = 0, from_iec_i = 0, grouping = 0, has_to = 0;
+    int padding = 0, header = 0;
+    const char *field_spec = NULL;
+    int invalid_mode = 0; /* 0 abort, 1 warn, 2 ignore, 3 fail */
     char suffix = 0;
     strvec ops;
     sv_init(&ops);
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
-        if (a[0] != '-' || !a[1]) { /* GNU getopt 允许选项出现在操作数之后 */
+        if (a[0] != '-' || !a[1]) {
             sv_push(&ops, a);
             continue;
         }
         if (strncmp(a, "--to=", 5) == 0) {
             has_to = 1;
-            if (strcmp(a + 5, "iec") == 0) iec = 1;
-            else if (strcmp(a + 5, "si") == 0) iec = 0;
+            if (strcmp(a + 5, "iec") == 0) { iec = 1; iec_i = 0; }
+            else if (strcmp(a + 5, "iec-i") == 0) { iec = 1; iec_i = 1; }
+            else if (strcmp(a + 5, "si") == 0) { iec = 0; iec_i = 0; }
             else {
                 errf("numfmt: invalid unit size: '%s'\n", a + 5);
                 sv_free(&ops);
                 return 1;
             }
         } else if (strncmp(a, "--from=", 7) == 0) {
-            if (strcmp(a + 7, "iec") == 0) from_iec = 1;
-            else if (strcmp(a + 7, "si") == 0) from_iec = 0;
+            if (strcmp(a + 7, "iec") == 0) { from_iec = 1; from_iec_i = 0; }
+            else if (strcmp(a + 7, "iec-i") == 0) { from_iec = 1; from_iec_i = 1; }
+            else if (strcmp(a + 7, "si") == 0) { from_iec = 0; from_iec_i = 0; }
             else {
                 errf("numfmt: invalid unit size: '%s'\n", a + 7);
                 sv_free(&ops);
@@ -1226,8 +1368,33 @@ int applet_numfmt(int argc, char **argv) {
             }
         } else if (strncmp(a, "--suffix=", 9) == 0) {
             suffix = a[9];
+        } else if (strncmp(a, "--padding=", 10) == 0) {
+            padding = atoi(a + 10);
+        } else if (strcmp(a, "--padding") == 0 && i + 1 < argc) {
+            padding = atoi(argv[++i]);
+        } else if (strncmp(a, "--field=", 8) == 0) {
+            field_spec = a + 8;
+        } else if ((strcmp(a, "--field") == 0 || strcmp(a, "-f") == 0) && i + 1 < argc) {
+            field_spec = argv[++i];
+        } else if (strncmp(a, "-f", 2) == 0 && a[2]) {
+            field_spec = a + 2;
+        } else if (strcmp(a, "--header") == 0 || strcmp(a, "--header=1") == 0) {
+            header = 1;
+        } else if (strcmp(a, "--header=0") == 0) {
+            header = 0;
         } else if (strcmp(a, "--grouping") == 0) {
             grouping = 1;
+        } else if (strncmp(a, "--invalid=", 10) == 0) {
+            const char *m = a + 10;
+            if (strcmp(m, "ignore") == 0) invalid_mode = 2;
+            else if (strcmp(m, "warn") == 0) invalid_mode = 1;
+            else if (strcmp(m, "fail") == 0) invalid_mode = 3;
+            else if (strcmp(m, "abort") == 0) invalid_mode = 0;
+            else {
+                errf("numfmt: invalid argument '%s' for '--invalid'\n", m);
+                sv_free(&ops);
+                return 1;
+            }
         } else if (strcmp(a, "--round=up") == 0 || strcmp(a, "--round=down") == 0 ||
                    strcmp(a, "--round=from-zero") == 0 || strcmp(a, "--round=towards-zero") == 0 ||
                    strcmp(a, "--round=nearest") == 0) {
@@ -1245,41 +1412,124 @@ int applet_numfmt(int argc, char **argv) {
     }
     int status = 0;
     int any = 0;
+    char buf[128];
     for (size_t oi = 0; oi < ops.count || !any; oi++) {
         const char *tok = (oi < ops.count) ? ops.items[oi] : NULL;
-        char *line = NULL;
-        if (!tok) {
-            line = fs_read_all_str(ws_io->in);
-            if (!line) break;
-            char *p = line;
-            while (*p) {
-                while (*p && (unsigned char)*p <= ' ') p++;
-                if (!*p) break;
-                char *start = p;
-                while (*p && (unsigned char)*p > ' ') p++;
-                char saved = *p;
-                *p = 0;
-                unsigned long long v;
-                if (numfmt_parse(start, from_iec, &v) != 0) {
-                    numfmt_bad(start, &status);
-                } else {
-                    if (has_to) numfmt_value(v, iec, suffix, grouping);
-                    else numfmt_plain(v, suffix, grouping);
+        if (tok) {
+            any = 1;
+            unsigned long long v;
+            if (numfmt_parse(tok, from_iec, from_iec_i, &v) != 0) {
+                if (invalid_mode == 0) {
+                    numfmt_bad(tok, &status);
+                    sv_free(&ops);
+                    return 2;
                 }
-                *p = saved;
-                if (*p) p++;
+                if (invalid_mode == 3) numfmt_bad(tok, &status);
+                else if (invalid_mode == 1) numfmt_diag(tok);
+                out(tok);
+                out("\n");
+            } else {
+                if (has_to) numfmt_render(v, 1, iec, iec_i, suffix, grouping, padding, buf, sizeof buf);
+                else numfmt_render(v, 0, 0, 0, suffix, grouping, padding, buf, sizeof buf);
+                out(buf);
+                out("\n");
             }
-            xfree(line);
-            break;
+            continue;
         }
+        char *line = fs_read_all_str(ws_io->in);
+        if (!line) break;
         any = 1;
-        unsigned long long v;
-        if (numfmt_parse(tok, from_iec, &v) != 0) {
-            numfmt_bad(tok, &status);
-        } else {
-            if (has_to) numfmt_value(v, iec, suffix, grouping);
-            else numfmt_plain(v, suffix, grouping);
+        char *p = line;
+        int lineno = 0;
+        while (*p) {
+            char *nl = strchr(p, '\n');
+            if (nl) *nl = 0;
+            if (header && lineno == 0) {
+                out(p);
+                out("\n");
+            } else if (field_spec) {
+                strbuf outl;
+                sb_init(&outl);
+                const char *s = p;
+                int idx = 0;
+                while (*s) {
+                    if (isspace((unsigned char)*s)) {
+                        sb_addc(&outl, *s++);
+                        continue;
+                    }
+                    const char *st = s;
+                    while (*s && !isspace((unsigned char)*s)) s++;
+                    idx++;
+                    if (!numfmt_field_hit(field_spec, idx)) {
+                        sb_add(&outl, st, (size_t)(s - st));
+                        continue;
+                    }
+                    char *ft = xstrndup(st, (size_t)(s - st));
+                    unsigned long long v;
+                    if (numfmt_parse(ft, from_iec, from_iec_i, &v) != 0) {
+                        if (invalid_mode == 0) {
+                            numfmt_bad(ft, &status);
+                            xfree(ft);
+                            sb_free(&outl);
+                            xfree(line);
+                            sv_free(&ops);
+                            return 2;
+                        }
+                        if (invalid_mode == 3) numfmt_bad(ft, &status);
+                        else if (invalid_mode == 1) numfmt_diag(ft);
+                        sb_add(&outl, st, (size_t)(s - st));
+                    } else {
+                        if (has_to) numfmt_render(v, 1, iec, iec_i, suffix, grouping, padding, buf, sizeof buf);
+                        else numfmt_render(v, 0, 0, 0, suffix, grouping, padding, buf, sizeof buf);
+                        sb_adds(&outl, buf);
+                    }
+                    xfree(ft);
+                }
+                out(sb_cstr(&outl));
+                out("\n");
+                sb_free(&outl);
+            } else {
+                const char *s = numfmt_skip_ws(p);
+                const char *st = s;
+                while (*s && !isspace((unsigned char)*s)) s++;
+                if (!*st) {
+                    out(p);
+                    out("\n");
+                } else {
+                    char *ft = xstrndup(st, (size_t)(s - st));
+                    unsigned long long v;
+                    if (numfmt_parse(ft, from_iec, from_iec_i, &v) != 0) {
+                        if (invalid_mode == 0) {
+                            numfmt_bad(ft, &status);
+                            xfree(ft);
+                            xfree(line);
+                            sv_free(&ops);
+                            return 2;
+                        }
+                        if (invalid_mode == 3) numfmt_bad(ft, &status);
+                        else if (invalid_mode == 1) numfmt_diag(ft);
+                        out(p);
+                        out("\n");
+                    } else {
+                        if (has_to) numfmt_render(v, 1, iec, iec_i, suffix, grouping, padding, buf, sizeof buf);
+                        else numfmt_render(v, 0, 0, 0, suffix, grouping, padding, buf, sizeof buf);
+                        out(buf);
+                        const char *rest = numfmt_skip_ws(s);
+                        if (*rest) {
+                            out(" ");
+                            out(rest);
+                        }
+                        out("\n");
+                    }
+                    xfree(ft);
+                }
+            }
+            lineno++;
+            if (!nl) break;
+            p = nl + 1;
         }
+        xfree(line);
+        break;
     }
     sv_free(&ops);
     return status;

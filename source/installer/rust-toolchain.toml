@@ -1,0 +1,6 @@
+# 安装器统一使用 GNU 宿主 Rust 工具链（x86_64-pc-windows-gnu）：
+# 链接器与资源编译器都来自 MinGW-w64 GCC，不再依赖 MSVC / Visual Studio /
+# Windows SDK。rustup 会自动使用此文件中指定的工具链。
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"
+profile = "minimal"

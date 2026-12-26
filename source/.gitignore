@@ -23,3 +23,24 @@
 /tex/manual/*.xdv
 /tex/manual/*.pdf
 /tex/manual/chapters/*.aux
+
+# 凭据与私钥：任何真实 API Key、Token、密码、证书密钥都不得入库
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.ppk
+*.kdbx
+*.secret
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+.npmrc
+.pypirc
+.netrc
+.git-credentials

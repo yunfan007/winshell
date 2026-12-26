@@ -141,50 +141,96 @@ static const char *signal_name(int sig) {
     case 17: return "SIGCHLD";
     case 18: return "SIGCONT";
     case 19: return "SIGSTOP";
+    case 20: return "SIGTSTP";
     default: return "SIG???";
     }
 }
 
-/* a background job lives as a thread of this shell; signal 0 only probes it */
-static int kill_job_pid(DWORD pid, int sig) {
-    if (!g_shell) return 0;
-    for (job *j = g_shell->jobs; j; j = j->next) {
-        if (pid != j->pid) continue;
-        if (sig > 0 && !j->done) {
-            /* Ask first: in-process applets (sleep, cat waiting on input) check
-               this flag and return, so the job thread unwinds normally and frees
-               its AST. Killing a thread inside the allocator is the last resort,
-               not the first move. */
-            if (j->cancel) InterlockedExchange(j->cancel, 1);
-            /* A thread blocked in ReadFile (cat/sort waiting on a pipe) never
-               reaches its cancel check; CancelSynchronousIo makes the read
-               return so the applet unwinds and frees its buffers. */
-            CancelSynchronousIo(j->proc);
-            if (WaitForSingleObject(j->proc, 500) == WAIT_OBJECT_0) {
-                j->done = 1;
-                /* Report the Unix-like 128+signo status.  A cooperative applet
-                   (sleep/cat) returns 130 on cancellation regardless of which
-                   signal was asked for, so overwrite its status here. */
-                j->status = 128 + sig;
-                return 1;
-            }
-            if (TerminateThread(j->proc, (UINT)(128 + sig))) {
-                j->done = 1;
-                j->status = 128 + sig;
-                /* TerminateThread skips the worker's epilogue: reclaim the
-                   bgctx, AST references and duplicated std handles it owned. */
-                ws_bg_abandon_job(j);
-                ws_bg_abandoned(); /* that thread will never decrement the gate */
-            }
-        }
-        return 1;
+static int sig_text_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (toupper((unsigned char)*a) != toupper((unsigned char)*b)) return 0;
+        a++;
+        b++;
     }
-    return 0;
+    return *a == 0 && *b == 0;
 }
 
-/* kill — 向进程发送终止信号。
- * 用法：kill [-信号] pid...
- * 要点：Windows 上统一映射为终止进程；被拒时提示 sudo。
+/* Parse NAME, SIGNAME or a decimal signal number; returns -1 if unknown. */
+static int parse_signal_text(const char *s) {
+    if (!s || !*s) return -1;
+    if (s[0] == 'S' && s[1] == 'I' && s[2] == 'G') s += 3;
+    if (*s >= '0' && *s <= '9') {
+        char *endp = NULL;
+        errno = 0;
+        long n = strtol(s, &endp, 10);
+        if (errno || !endp || *endp || n < 0 || n > 64) return -1;
+        return (int)n;
+    }
+    if (sig_text_eq(s, "HUP")) return 1;
+    if (sig_text_eq(s, "INT")) return 2;
+    if (sig_text_eq(s, "QUIT")) return 3;
+    if (sig_text_eq(s, "ABRT")) return 6;
+    if (sig_text_eq(s, "KILL")) return 9;
+    if (sig_text_eq(s, "ALRM")) return 14;
+    if (sig_text_eq(s, "TERM")) return 15;
+    if (sig_text_eq(s, "CONT")) return 18;
+    if (sig_text_eq(s, "STOP")) return 19;
+    if (sig_text_eq(s, "TSTP")) return 20;
+    return -1;
+}
+
+static job *job_by_pid(DWORD pid) {
+    if (!g_shell) return NULL;
+    for (job *j = g_shell->jobs; j; j = j->next)
+        if (j->pid == pid) return j;
+    return NULL;
+}
+
+/* Apply a signal to one of this shell's background jobs.  STOP/TSTP really
+   suspend the worker, its pipeline threads and its child process tree;
+   CONT resumes them.  Termination first asks the job to unwind, then falls
+   back to terminating the thread and its Job Object. */
+static int signal_job(job *j, int sig) {
+    if (!j) return 0;
+    if (sig == 0) return 1;
+    if (sig == 19 || sig == 20) return job_set_stopped(j, 1) == 0;
+    if (sig == 18) return job_set_stopped(j, 0) == 0;
+    if (j->done) return 1;
+    if (j->stopped) job_set_stopped(j, 0);
+    /* Stop external children first (this unblocks a worker waiting on them)
+       and cancel every thread; a normal pipeline then unwinds, joins its
+       segment threads and frees its AST/clone without TerminateThread. */
+    job_interrupt(j);
+    job_terminate_children(j, (UINT)(128 + sig));
+    HANDLE ph = j->proc ? wh_raw(j->proc) : NULL;
+    if (ph) {
+        if (WaitForSingleObject(ph, 2000) == WAIT_OBJECT_0) {
+            j->done = 1;
+            /* Report the Unix-like 128+signo status.  A cooperative applet
+               returns 130 on cancellation regardless of which signal was
+               asked for, so overwrite its status here. */
+            j->status = 128 + sig;
+            return 1;
+        }
+        if (TerminateThread(ph, (UINT)(128 + sig))) {
+            j->done = 1;
+            j->status = 128 + sig;
+            /* TerminateThread skips the worker's epilogue: reclaim the
+               bgctx, AST references and duplicated std handles it owned. */
+            ws_bg_abandon_job(j);
+            ws_bg_abandoned(); /* that thread will never decrement the gate */
+            return 1;
+        }
+        return 0;
+    }
+    job_terminate_children(j, (UINT)(128 + sig));
+    return 1;
+}
+
+/* kill — 向进程发送信号。
+ * 用法：kill [-s 信号 | -n 编号 | -信号] PID...
+ * 要点：本 shell 的后台作业支持 STOP/TSTP/CONT 挂起与恢复；
+ *       外部进程统一映射为终止进程；被拒时提示 sudo。
  */
 int applet_kill(int argc, char **argv) {
     int sig = 15;
@@ -195,14 +241,14 @@ int applet_kill(int argc, char **argv) {
             listed = 1;
             continue;
         }
-        if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
-            const char *s = argv[++i];
-            if (s[0] == 'S' && s[1] == 'I' && s[2] == 'G') s += 3;
-            if (strcmp(s, "KILL") == 0 || strcmp(s, "9") == 0) sig = 9;
-            else if (strcmp(s, "TERM") == 0 || strcmp(s, "15") == 0) sig = 15;
-            else if (strcmp(s, "HUP") == 0) sig = 1;
-            else if (strcmp(s, "INT") == 0) sig = 2;
-            else if (*s >= '0' && *s <= '9') sig = atoi(s);
+        if ((strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "-n") == 0) && i + 1 < argc) {
+            int parsed = parse_signal_text(argv[++i]);
+            if (parsed < 0) {
+                errf("kill: %s: invalid signal specification\n", argv[i]);
+                return 1;
+            }
+            sig = parsed;
+            if (sig == 0) check_only = 1;
             continue;
         }
         if (strcmp(argv[i], "-0") == 0) {
@@ -211,19 +257,19 @@ int applet_kill(int argc, char **argv) {
             continue;
         }
         if (argv[i][0] == '-' && argv[i][1]) {
-            const char *s = argv[i] + 1;
-            if (s[0] == 'S' && s[1] == 'I' && s[2] == 'G') s += 3;
-            if (strcmp(s, "KILL") == 0) sig = 9;
-            else if (strcmp(s, "TERM") == 0) sig = 15;
-            else if (strcmp(s, "HUP") == 0) sig = 1;
-            else if (strcmp(s, "INT") == 0) sig = 2;
-            else if (*s >= '0' && *s <= '9') sig = atoi(s);
+            int parsed = parse_signal_text(argv[i] + 1);
+            if (parsed < 0) {
+                errf("kill: %s: invalid signal specification\n", argv[i]);
+                return 1;
+            }
+            sig = parsed;
+            if (sig == 0) check_only = 1;
             continue;
         }
         break;
     }
     if (listed) {
-        for (int s = 1; s <= 19; s++) {
+        for (int s = 1; s <= 20; s++) {
             if (s == 4 || s == 5 || s == 7 || s == 8 || s == 10 || s == 11 || s == 12 || s == 13 ||
                 s == 16)
                 continue;
@@ -235,22 +281,46 @@ int applet_kill(int argc, char **argv) {
         errf("kill: usage: kill [-s sigspec | -n signum | -sigspec] pid ...\n");
         return 2;
     }
+    int send_sig = (check_only && sig == 0) ? 0 : sig;
     int status = 0;
     for (; i < argc; i++) {
+        const char *arg = argv[i];
+        if (arg[0] == '%') {
+            job *j = job_find(g_shell, arg);
+            if (!j) {
+                errf("kill: %s: no such job\n", arg);
+                status = 1;
+                continue;
+            }
+            if (!signal_job(j, send_sig)) {
+                errf("kill: %s: cannot signal job\n", arg);
+                status = 1;
+            }
+            continue;
+        }
         char *endp = NULL;
         errno = 0;
-        long pid = strtol(argv[i], &endp, 10);
-        if (errno == ERANGE || endp == argv[i] || (endp && *endp) || pid <= 0 ||
+        long pid = strtol(arg, &endp, 10);
+        if (errno == ERANGE || endp == arg || (endp && *endp) || pid <= 0 ||
             (unsigned long)pid > 0xFFFFFFFFUL) {
-            errf("kill: %s: arguments must be process or job IDs\n", argv[i]);
+            errf("kill: %s: arguments must be process or job IDs\n", arg);
             status = 1;
+            continue;
+        }
+        /* $! is a background job's thread id, which shares the integer space
+           with process ids: check our own jobs before OpenProcess(). */
+        job *own = job_by_pid((DWORD)pid);
+        if (own) {
+            if (!signal_job(own, send_sig)) {
+                errf("kill: (%ld) - cannot signal job\n", pid);
+                status = 1;
+            }
             continue;
         }
         HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD)pid);
         if (!h) {
-            /* background jobs run as threads inside this shell, so $! is a thread id */
-            if (kill_job_pid((DWORD)pid, (sig == 0 || check_only) ? 0 : sig)) continue;
-            if (GetLastError() == ERROR_ACCESS_DENIED) {
+            DWORD err = GetLastError();
+            if (err == ERROR_ACCESS_DENIED) {
                 /* another user's or a service's process: a cached sudo session
                    lets the daemon terminate it with SYSTEM rights */
                 int frc = 1;
@@ -263,11 +333,17 @@ int applet_kill(int argc, char **argv) {
             status = 1;
             continue;
         }
-        if (sig == 0 || check_only) {
+        if (send_sig == 0) {
             CloseHandle(h);
             continue;
         }
-        if (!TerminateProcess(h, (UINT)(128 + sig))) {
+        if (send_sig == 18 || send_sig == 19 || send_sig == 20) {
+            errf("kill: (%ld) - Operation not permitted\n", pid);
+            CloseHandle(h);
+            status = 1;
+            continue;
+        }
+        if (!TerminateProcess(h, (UINT)(128 + send_sig))) {
             errf("kill: (%ld) - %s\n", pid, ws_strerror());
             status = 1;
         }
@@ -321,7 +397,7 @@ int applet_sleep(int argc, char **argv) {
        background job must let the thread return through its normal cleanup
        instead of being terminated inside the heap. */
     while (ms > 0) {
-        if (g_shell && g_shell->cancel && *g_shell->cancel) return 130;
+        if (ws_cancel_requested()) return 130;
         DWORD slice = ms > 50 ? 50 : (DWORD)ms;
         Sleep(slice);
         ms -= slice;
@@ -348,7 +424,7 @@ int applet_yes(int argc, char **argv) {
     sb_addc(&line, '\n');
     int status = 0;
     for (;;) {
-        if (g_shell && g_shell->cancel && *g_shell->cancel) break;
+        if (ws_cancel_requested()) break;
         io_flush(ws_io);
         DWORD wrote = 0;
         if (!WriteFile(ws_io->outh, line.data, (DWORD)line.len, &wrote, NULL)) {
@@ -570,59 +646,125 @@ static void tz_restore(char *saved) {
     ws_tzset();
 }
 
-/* date 的格式化：MSVC 的 strftime 不认 %s/%N，先用哨兵占位再回填。
-   另外 strftime 返回 0 时缓冲区内容是未定义的，必须自己补 NUL —— 之前
-   这里直接把未初始化的栈缓冲交给 out()，`date +%s` 会读越过缓冲区。 */
-static void date_format(const char *fmt, struct tm *tmv, long long epoch, int iso_colon, int utc) {
-    char patched[512];
-    size_t pi = 0;
-    for (const char *f = fmt; *f && pi + 2 < sizeof(patched); f++) {
-        if (f[0] == '%' && f[1] == 's') {
-            patched[pi++] = '\x01';
-            f++;
-        } else if (f[0] == '%' && f[1] == 'N') {
-            patched[pi++] = '\x02';
-            f++;
-        } else if (f[0] == '%' && f[1] == 'z' && utc) {
-            /* -u 时 MSVC 的 %z 仍按本地时区给偏移，自己填 +0000 */
-            patched[pi++] = '\x03';
-            f++;
-        } else if (f[0] == '%' && f[1] == '%') {
-            patched[pi++] = *f++;
-            patched[pi++] = *f;
-        } else {
-            patched[pi++] = *f;
-        }
+static void date_iso_week(struct tm *tmv, int *week, int *isoyear) {
+    static const int mdays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int y = tmv->tm_year + 1900;
+    int yday = tmv->tm_yday;
+    int wday = tmv->tm_wday ? tmv->tm_wday : 7; /* Mon=1..Sun=7 */
+    int thursday = yday + (4 - wday);
+    int diy = 365 + ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0);
+    if (thursday < 0) {
+        y--;
+        int pd = 365 + ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0);
+        thursday += pd;
+    } else if (thursday >= diy) {
+        thursday -= diy;
+        y++;
     }
-    patched[pi] = 0;
-    char buf[1024];
-    buf[0] = 0;
-    size_t n = strftime(buf, sizeof(buf) - 1, patched, tmv);
-    buf[n < sizeof(buf) ? n : sizeof(buf) - 1] = 0;
+    (void)mdays;
+    *week = thursday / 7 + 1;
+    *isoyear = y;
+}
+
+/* date 的格式化：自己实现常用 strftime 说明符，避免 UCRT 不认识 %F/%T/%V/%G
+   等 GNU 扩展时整条格式输出为空。 */
+static void date_format(const char *fmt, struct tm *tmv, long long epoch, int iso_colon, int utc) {
+    static const char *const wday_full[7] = {"Sunday", "Monday", "Tuesday", "Wednesday",
+                                             "Thursday", "Friday", "Saturday"};
+    static const char *const wday_abbr[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char *const mon_full[12] = {"January", "February", "March", "April", "May",
+                                             "June", "July", "August", "September", "October",
+                                             "November", "December"};
+    static const char *const mon_abbr[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                             "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     strbuf o;
     sb_init(&o);
-    for (size_t k = 0; buf[k]; k++) {
-        if (buf[k] == '\x01') sb_printf(&o, "%lld", epoch);
-        else if (buf[k] == '\x02') sb_adds(&o, "000000000");
-        else if (buf[k] == '\x03') sb_adds(&o, iso_colon ? "+00:00" : "+0000");
-        else sb_addc(&o, buf[k]);
+    int wday = tmv->tm_wday;
+    int mon = tmv->tm_mon;
+    long off = 0;
+    if (!utc) {
+        struct tm tmp = *tmv;
+        time_t as_utc = _mkgmtime(&tmp);
+        off = (long)(as_utc - (time_t)epoch);
     }
-    /* ISO 8601 的时区是 +00:00；MSVC 的 %z 只会给 +0000 */
-    if (iso_colon && o.len >= 5) {
-        size_t z = o.len - 5;
-        if ((o.data[z] == '+' || o.data[z] == '-') && isdigit((unsigned char)o.data[z + 1]) &&
-            isdigit((unsigned char)o.data[z + 2]) && isdigit((unsigned char)o.data[z + 3]) &&
-            isdigit((unsigned char)o.data[z + 4])) {
-            char sign = o.data[z], h1 = o.data[z + 1], h2 = o.data[z + 2], m1 = o.data[z + 3],
-                 m2 = o.data[z + 4];
-            o.len = z;
-            sb_addc(&o, sign);
-            sb_addc(&o, h1);
-            sb_addc(&o, h2);
-            sb_addc(&o, ':');
-            sb_addc(&o, m1);
-            sb_addc(&o, m2);
-            o.data[o.len] = 0;
+    int week = 0, isoyear = 0;
+    date_iso_week(tmv, &week, &isoyear);
+    for (const char *f = fmt; *f; f++) {
+        if (*f != '%' || !f[1]) {
+            sb_addc(&o, *f);
+            continue;
+        }
+        f++;
+        char c = *f;
+        int hour12 = tmv->tm_hour % 12;
+        if (hour12 == 0) hour12 = 12;
+        switch (c) {
+        case 'Y': sb_printf(&o, "%04d", tmv->tm_year + 1900); break;
+        case 'y': sb_printf(&o, "%02d", (tmv->tm_year + 1900) % 100); break;
+        case 'C': sb_printf(&o, "%02d", (tmv->tm_year + 1900) / 100); break;
+        case 'm': sb_printf(&o, "%02d", tmv->tm_mon + 1); break;
+        case 'd': sb_printf(&o, "%02d", tmv->tm_mday); break;
+        case 'e': sb_printf(&o, "%2d", tmv->tm_mday); break;
+        case 'H': sb_printf(&o, "%02d", tmv->tm_hour); break;
+        case 'I':
+        case 'l':
+            if (c == 'l') sb_printf(&o, "%2d", hour12);
+            else sb_printf(&o, "%02d", hour12);
+            break;
+        case 'M': sb_printf(&o, "%02d", tmv->tm_min); break;
+        case 'S': sb_printf(&o, "%02d", tmv->tm_sec); break;
+        case 'R': sb_printf(&o, "%02d:%02d", tmv->tm_hour, tmv->tm_min); break;
+        case 'T':
+            sb_printf(&o, "%02d:%02d:%02d", tmv->tm_hour, tmv->tm_min, tmv->tm_sec);
+            break;
+        case 'F':
+            sb_printf(&o, "%04d-%02d-%02d", tmv->tm_year + 1900, tmv->tm_mon + 1,
+                      tmv->tm_mday);
+            break;
+        case 'D':
+            sb_printf(&o, "%02d/%02d/%02d", tmv->tm_mon + 1, tmv->tm_mday,
+                      (tmv->tm_year + 1900) % 100);
+            break;
+        case 'p': sb_adds(&o, tmv->tm_hour < 12 ? "AM" : "PM"); break;
+        case 'P': sb_adds(&o, tmv->tm_hour < 12 ? "am" : "pm"); break;
+        case 'A':
+            if (wday >= 0 && wday < 7) sb_adds(&o, wday_full[wday]);
+            break;
+        case 'a':
+            if (wday >= 0 && wday < 7) sb_adds(&o, wday_abbr[wday]);
+            break;
+        case 'B':
+            if (mon >= 0 && mon < 12) sb_adds(&o, mon_full[mon]);
+            break;
+        case 'b':
+        case 'h':
+            if (mon >= 0 && mon < 12) sb_adds(&o, mon_abbr[mon]);
+            break;
+        case 'u': sb_printf(&o, "%d", wday == 0 ? 7 : wday); break;
+        case 'w': sb_printf(&o, "%d", wday); break;
+        case 'j': sb_printf(&o, "%03d", tmv->tm_yday + 1); break;
+        case 'V': sb_printf(&o, "%02d", week); break;
+        case 'G': sb_printf(&o, "%04d", isoyear); break;
+        case 's': sb_printf(&o, "%lld", epoch); break;
+        case 'N': sb_adds(&o, "000000000"); break;
+        case 'z': {
+            long ao = off < 0 ? -off : off;
+            char sign = off < 0 ? '-' : '+';
+            if (iso_colon) sb_printf(&o, "%c%02ld:%02ld", sign, ao / 3600, (ao % 3600) / 60);
+            else sb_printf(&o, "%c%02ld%02ld", sign, ao / 3600, (ao % 3600) / 60);
+            break;
+        }
+        case 'Z':
+            if (utc) sb_adds(&o, "UTC");
+            else sb_adds(&o, tzname[0] ? tzname[0] : "UTC");
+            break;
+        case 'n': sb_addc(&o, '\n'); break;
+        case 't': sb_addc(&o, '\t'); break;
+        case '%': sb_addc(&o, '%'); break;
+        default:
+            sb_addc(&o, '%');
+            sb_addc(&o, c);
+            break;
         }
     }
     out(sb_cstr(&o));
@@ -685,10 +827,16 @@ static int date_parse(const char *s, int utc, long long *epoch) {
         }
     }
     if (!got_date && !got_time) return -1;
+    if (got_date) {
+        static const unsigned char mdays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        unsigned maxd = (mo >= 1 && mo <= 12) ? mdays[mo - 1] : 0;
+        if (mo == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) maxd = 29;
+        if (mo < 1 || mo > 12 || d < 1 || d > maxd) return -1;
+    }
+    if (got_time && (h > 23 || mi > 59 || se > 60)) return -1;
     struct tm tmv;
     memset(&tmv, 0, sizeof(tmv));
     if (got_date) {
-        if (mo < 1 || mo > 12 || d < 1 || d > 31) return -1;
         tmv.tm_year = (int)y - 1900;
         tmv.tm_mon = (int)mo - 1;
         tmv.tm_mday = (int)d;
@@ -994,14 +1142,55 @@ int applet_cal(int argc, char **argv) {
  */
 
 int applet_uptime(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+    int pretty = 0, since = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--pretty") == 0) pretty = 1;
+        else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--since") == 0) since = 1;
+        else {
+            errf("uptime: invalid option -- '%s'\n", argv[i]);
+            return 1;
+        }
+    }
     unsigned long long ms = GetTickCount64();
     unsigned long long secs = ms / 1000;
     unsigned long long days = secs / 86400;
     unsigned long long hours = (secs % 86400) / 3600;
     unsigned long long mins = (secs % 3600) / 60;
     time_t now = time(NULL);
+    if (since) {
+        time_t boot = now - (time_t)secs;
+        struct tm btm;
+        if (ws_localtime(&btm, &boot) == 0) {
+            char buf[32];
+            strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &btm);
+            out(buf);
+            out("\n");
+        }
+        return 0;
+    }
+    if (pretty) {
+        unsigned long long weeks = days / 7;
+        unsigned long long rem_days = days % 7;
+        out("up ");
+        int printed = 0;
+        if (weeks) { outf("%llu week%s", weeks, weeks == 1 ? "" : "s"); printed = 1; }
+        if (rem_days) {
+            if (printed) out(", ");
+            outf("%llu day%s", rem_days, rem_days == 1 ? "" : "s");
+            printed = 1;
+        }
+        if (hours) {
+            if (printed) out(", ");
+            outf("%llu hour%s", hours, hours == 1 ? "" : "s");
+            printed = 1;
+        }
+        if (mins || !printed) {
+            if (printed) out(", ");
+            outf("%llu minute%s", mins, mins == 1 ? "" : "s");
+        }
+        out("\n");
+        return 0;
+    }
     struct tm tmv;
     ws_localtime(&tmv, &now);
     char clock[16];

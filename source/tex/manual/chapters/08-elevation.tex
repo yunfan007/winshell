@@ -51,11 +51,11 @@ Windows 没有 \code{setuid} 位，也没有“临时把当前进程变成管理
 \toprule
 \textbf{op} & \textbf{名称} & \textbf{用途} \\
 \midrule
-1 / 2 & \code{PING} / \code{PONG} & 存活探测；\code{sudo -l} 与安装程序的 \code{--check} 都用它 \\
+1 / 2 & \code{PING} / \code{PONG} & 存活探测（客户端只连管道，不交换帧） \\
 3 / 4 & \code{AUTH} / \code{AUTH\_REPLY} & 递交账户名、密码与 TTL（0 = 永久），取回 32 字节会话令牌；失败带 Win32 码 \\
 5 / 6 & \code{RUN} / \code{RUN\_REPLY} & 带令牌提交命令行，返回退出码与输出 \\
 7 / 8 & \code{QUIT} / \code{QUIT\_REPLY} & 撤销令牌（\code{sudo -k}） \\
-9 / 10 & \code{STATUS} / \code{STATUS\_REPLY} & 查询守护进程状态、剩余缓存时间 \\
+9 / 10 & \code{STATUS} / \code{STATUS\_REPLY} & 查询守护进程状态与已运行时间；\code{sudo -l} 使用它 \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -65,13 +65,34 @@ Windows 没有 \code{setuid} 位，也没有“临时把当前进程变成管理
 \section{认证与授权流程}
 
 \begin{enumerate}
-  \item 客户端连接 \code{\textbackslash\textbackslash.\textbackslash pipe\textbackslash winshell-elevate}。管道由守护进程以 \code{FILE\_FLAG\_FIRST\_PIPE\_INSTANCE} 创建，因此谁先占坑谁就是服务端，恶意进程无法抢先伪装。
+  \item 客户端连接 \code{\textbackslash\textbackslash.\textbackslash pipe\textbackslash winshell-elevate-v1}。管道由守护进程以 \code{FILE\_FLAG\_FIRST\_PIPE\_INSTANCE} 创建，因此谁先占坑谁就是服务端，恶意进程无法抢先伪装。安装后的守护进程由计划任务以 SYSTEM 身份启动，Task Scheduler 把它放在会话 0，服务所有本地交互会话；只有开发时手动在同会话启动的守护进程才拒绝跨会话客户端。远程客户端拿不到本地 PID，会被直接拒绝。
   \item 客户端反查服务端：管道对端的进程映像必须是 \code{HKLM\textbackslash SOFTWARE\textbackslash WinShell:InstallDir} 下登记的 \file{winshelld.exe}，且令牌用户是 \code{S-1-5-18}（SYSTEM）。这一条防的是“假守护进程骗密码”。
-  \item 客户端发 \code{AUTH}：账户名 + 密码。守护进程用 \code{LogonUserW} 多域多登录类型校验，成功则按 TTL 生成令牌，检查该账户是否属于 \code{BUILTIN\textbackslash Administrators} 或列在 \code{sudoers.txt} 里。
+  \item 客户端发 \code{AUTH}：账户名 + 密码。守护进程用 \code{LogonUserW} 多域多登录类型校验，成功则按 TTL 生成令牌，检查该账户是否属于 \code{BUILTIN\textbackslash Administrators} 或命中 \code{sudoers.txt} 白名单（账户名、规范化域账户、账户 SID，或 \code{\%} 组条目按令牌中已启用的组匹配）。
   \item 通过后回 \code{AUTH\_REPLY} 带令牌；客户端把它缓存在内存里；sudo 300 秒内不再要密码，su 直到撤销。
   \item \code{sudo 命令} 发 \code{RUN}：令牌 + 命令行。守护进程复核令牌、把命令行交给 \file{winshell.exe -c}，用 \code{CreateProcessAsUser} 以管理员令牌启动，读走输出、回传退出码。
   \item 每次请求（成功、失败、被拒）追加一行到 \code{\%ProgramData\%\textbackslash WinShell\textbackslash audit.log}：时间、账户、SID、命令、结果。
 \end{enumerate}
+
+\paragraph{白名单语法与域账户}
+\code{sudoers.txt} 在每次 \code{AUTH} 时重新读取，一行一个条目，前后空白与 CRLF 行尾会被去掉，\code{\#} 开头为注释。授权规则见表~\ref{tab:allow-syntax}。
+
+\begin{table}[H]
+\centering\small
+\caption{sudoers.txt 条目语法}
+\label{tab:allow-syntax}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{4.6cm} X@{}}
+\toprule
+\textbf{条目} & \textbf{匹配对象} \\
+\midrule
+\code{用户名}、\code{DOMAIN\textbackslash 用户名}、\code{用户名@域} & 输入账户名或令牌 SID 反查出的规范账户名与域，大小写不敏感；\code{DOMAIN\textbackslash user} 同时覆盖用户只输入短名的情况 \\
+\code{S-1-...} & 账户 SID 精确匹配（字符串形式，不区分大小写） \\
+\code{\%组名}、\code{\%DOMAIN\textbackslash 组名} & 用 \code{LookupAccountNameW} 解析组 SID（接受本机组、内建组、域组），再查 \code{LogonUserW} 令牌的 \code{TokenGroups} \\
+\code{\%S-1-...} & 直接用组 SID 查同一个 \code{TokenGroups} 列表 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+组匹配只认令牌中 \code{SE\_GROUP\_ENABLED} 且不是 \code{SE\_GROUP\_USE\_FOR\_DENY\_ONLY} 的组，禁用组与 deny-only 组不会授权；域账户的组由 Windows 在登录时写进令牌，本进程不查目录服务。组条目必须以 \code{\%} 开头，不会和同名普通账户混淆。白名单只在认证时生效：已签发的 300 秒令牌或永久 \code{su} 令牌不会因为随后删改文件而即时失效，需要立即收回时用 \code{sudo -k}/\code{su -k} 或重启守护进程。
 
 \section{威胁模型}
 
@@ -83,7 +104,7 @@ Windows 没有 \code{setuid} 位，也没有“临时把当前进程变成管理
 \textbf{威胁} & \textbf{对策} & \textbf{残余风险} \\
 \midrule
 恶意进程抢先建同名管道，冒充守护进程骗密码 & \code{FILE\_FLAG\_FIRST\_PIPE\_INSTANCE}；客户端校验服务端映像与 SYSTEM 身份 & 若攻击者已能替换安装目录下的 exe，则等同已提权 \\
-其他用户连接管道 & DACL 只放行 SYSTEM、管理员组与已认证用户；会话按 SID 隔离 & 同机管理员本来就有全权 \\
+其他用户连接管道 & DACL 只放行 SYSTEM、管理员组与已认证用户；守护进程只接受本地客户端，每个请求仍需密码与白名单认证 & 同机管理员本来就有全权 \\
 暴力猜密码 & 连续失败 5 次锁定 60 秒；审计留痕 & 慢速喷洒仍可能，依赖账户策略 \\
 令牌被同机进程窃取 & 令牌只在客户端进程内存中，不落盘；进程退出即失效 & 同用户权限的进程可读内存，这是 Windows 的固有边界 \\
 被授权用户执行任意命令 & \code{sudoers.txt} 只决定“谁能用”，不限制“能用什么” & 与 Linux \code{sudo} 的默认行为一致，需要细粒度就用独立账户 \\
@@ -102,7 +123,7 @@ Windows 没有 \code{setuid} 位，也没有“临时把当前进程变成管理
 \toprule
 \textbf{现象} & \textbf{检查} \\
 \midrule
-\code{sudo: 无法连接守护进程} & \code{winshell-installer.exe --check} 看计划任务与管道；任务被组策略禁用时需手动启动 \file{winshelld.exe} \\
+\code{sudo: 提权守护进程未运行} 或提示管道被非受信任的程序占用 & 运行 \code{winshell-installer.exe --check} 看计划任务与管道；如果管道被占用，说明有旧目录或旧版本的 \file{winshelld.exe} 残留，重新运行新版安装包即可（安装前会 \code{taskkill} 旧实例）；任务被组策略禁用时需手动启动 \file{winshelld.exe} \\
 密码正确但提示未授权 & 账户不在管理员组且不在 \code{sudoers.txt}；\code{sudo -l} 会显示当前身份与判定结果 \\
 提示锁定 & 连续失败 5 次；等 60 秒，或重启守护进程清空计数 \\
 每次都要输密码 & sudo 令牌 300 秒、su 无超时；若守护进程刚重启，缓存必然为空 \\

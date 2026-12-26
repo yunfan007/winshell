@@ -1,34 +1,28 @@
 ﻿<#
 .SYNOPSIS
-    Build a complete offline media bundle for WinShell's native toolchains.
+    Build a complete offline media bundle for WinShell's GCC-based toolchains.
 .DESCRIPTION
-    Downloads PowerShell 7 and WinLibs GCC 16.2 portable archives, creates a
-    Visual Studio Build Tools layout for the Rust MSVC target, and packages the
-    already-installed Rust stable MSVC toolchain into a portable archive.
-    This script only prepares files under its sibling offline-toolchains folder; it never
-    installs software on the current PC. Lean and TeX are intentionally omitted.
+    Downloads PowerShell 7 and WinLibs GCC 16.2 portable archives, bundles the
+    7-Zip extractor, and packages the already-installed GNU-hosted Rust
+    toolchain (stable-x86_64-pc-windows-gnu) into a portable archive.
+    No Visual Studio / MSVC / Windows SDK component is downloaded or packaged.
+    This script only prepares files under its sibling offline-toolchains folder;
+    it never installs software on the current PC. Lean and TeX are omitted.
 #>
 [CmdletBinding()]
 param(
     [string]$OutputDir = '',
-    [string]$SearchRoot = '',
-    [switch]$SkipVisualStudioLayout,
+    [string]$RustToolchainPath = '',
     [switch]$CheckOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($OutputDir)) { $OutputDir = Join-Path $PSScriptRoot 'offline-toolchains' }
-if ([string]::IsNullOrWhiteSpace($SearchRoot)) {
-    $SearchRoot = (Get-Item -LiteralPath $PSScriptRoot).PSDrive.Root
-    if ([string]::IsNullOrWhiteSpace($SearchRoot)) { $SearchRoot = [IO.Path]::GetPathRoot($PSScriptRoot) }
-}
 $OutputDir = [IO.Path]::GetFullPath($OutputDir)
 $dirs = @{
     PowerShell = Join-Path $OutputDir 'powershell'
     Gcc = Join-Path $OutputDir 'gcc'
-    VisualStudio = Join-Path $OutputDir 'visual-studio'
-    Downloads = Join-Path $OutputDir 'downloads'
     Rust = Join-Path $OutputDir 'rust'
 }
 
@@ -72,33 +66,6 @@ function Download-Verified([string]$Url, [string]$Path, [string]$Sha256 = '', [l
     }
 }
 
-function Get-ToolchainInventory {
-    $scanCsv = Join-Path $env:TEMP 'winshell-toolchain-scan.csv'
-    if (Test-Path -LiteralPath $scanCsv) {
-        Write-Host "复用已有 F 盘扫描结果：$scanCsv"
-        $rows = @(Import-Csv -LiteralPath $scanCsv | ForEach-Object {
-            [pscustomobject]@{ FullName=$_.FullName; Name=(Split-Path -Leaf $_.FullName); Length=[long]$_.Length; LastWriteTime=$_.LastWriteTime }
-        })
-        return $rows
-    }
-    if (-not (Test-Path -LiteralPath $SearchRoot)) { throw "搜索根目录不存在：$SearchRoot" }
-    Step "递归扫描 $SearchRoot 中的已有工具链与安装介质"
-    $wanted = @('pwsh.exe','cl.exe','rc.exe','rustup-init.exe','rustup.exe','rustc.exe','cargo.exe','xelatex.exe','vs_buildtools.exe','vs_setup.exe')
-    $matches = [System.Collections.Generic.List[object]]::new()
-    $count = 0
-    Get-ChildItem -LiteralPath $SearchRoot -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
-        $count++
-        if (($wanted -contains $_.Name.ToLowerInvariant()) -or $_.Name -match '^(PowerShell|VS_BuildTools|rustup).*\.(msi|msixbundle|exe)$') {
-            $matches.Add([pscustomobject]@{ FullName=$_.FullName; Name=$_.Name; Length=$_.Length; LastWriteTime=$_.LastWriteTime })
-            Write-Host "找到：$($_.FullName)"
-        }
-        if (($count % 20000) -eq 0) { Write-Progress -Activity "扫描 $SearchRoot" -Status "$count 个文件，发现 $($matches.Count) 个候选项" }
-    }
-    Write-Progress -Activity "扫描 $SearchRoot" -Completed
-    $matches | Export-Csv -LiteralPath $scanCsv -NoTypeInformation -Encoding UTF8
-    return @($matches)
-}
-
 if ($CheckOnly) {
     Write-Host "离线包目录：$OutputDir"
     foreach ($dir in $dirs.Values) { Write-Host ("{0}: {1}" -f $dir,(Test-Path -LiteralPath $dir)) }
@@ -108,16 +75,13 @@ if ($CheckOnly) {
     exit 0
 }
 
-$winget = Get-Command winget -ErrorAction SilentlyContinue
-$inventory = Get-ToolchainInventory
 foreach ($dir in $dirs.Values) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
 
 Step '下载 PowerShell 7 x64 portable ZIP'
-$localPowerShellZip = $inventory | Where-Object { $_.Name -match '^PowerShell-[0-9.]+-win-x64\.zip$' } | Select-Object -First 1
-if ($localPowerShellZip) {
-    $powerShellPath = Join-Path $dirs.PowerShell $localPowerShellZip.Name
-    Copy-Item -LiteralPath $localPowerShellZip.FullName -Destination $powerShellPath -Force
-    Write-Host "复用 F 盘已有 PowerShell portable ZIP：$($localPowerShellZip.FullName)" -ForegroundColor Green
+$existingPs = Get-ChildItem -LiteralPath $dirs.PowerShell -Filter 'PowerShell-*-win-x64.zip' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($existingPs) {
+    $powerShellPath = $existingPs.FullName
+    Write-Host "复用已有 PowerShell portable ZIP：$powerShellPath" -ForegroundColor Green
 } else {
     $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/PowerShell/PowerShell/releases/latest' -TimeoutSec 60
     if ($release.prerelease) { throw 'PowerShell API 返回了预发布版，拒绝打包。' }
@@ -145,120 +109,58 @@ foreach ($fileName in @('7z.exe','7z.dll','License.txt')) {
     Copy-Item -LiteralPath $from -Destination (Join-Path $extractorDir $fileName) -Force
 }
 
-Step '准备 Visual Studio Build Tools 官方 bootstrapper'
-$vsBootstrap = Join-Path $dirs.Downloads 'vs_BuildTools.exe'
-if (-not (Test-Path -LiteralPath $vsBootstrap)) {
-    $downloaded = Get-ChildItem -LiteralPath $dirs.Downloads -File -Filter '*.exe' |
-        Where-Object { $_.Name -like 'Visual Studio BuildTools 2022_*.exe' } |
-        Select-Object -First 1
-    if ($downloaded) {
-        $signature = Get-AuthenticodeSignature -LiteralPath $downloaded.FullName
-        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
-            throw '已下载 VS 引导程序的微软签名验证失败。'
-        }
-        Copy-Item -LiteralPath $downloaded.FullName -Destination $vsBootstrap
-    }
+Step '打包本机 GNU 宿主 Rust 工具链（stable-x86_64-pc-windows-gnu）'
+$toolchainName = 'stable-x86_64-pc-windows-gnu'
+if ([string]::IsNullOrWhiteSpace($RustToolchainPath)) {
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+    $RustToolchainPath = Join-Path $rustupHome "toolchains\$toolchainName"
 }
-if (-not (Test-Path -LiteralPath $vsBootstrap)) {
-    $localVs = $inventory | Where-Object { $_.Name -match '^vs_BuildTools.*\.exe$' } | Select-Object -First 1
-    if ($localVs) {
-        Copy-Item -LiteralPath $localVs.FullName -Destination $vsBootstrap -Force
-        Write-Host "复用 F 盘已有 VS bootstrapper：$($localVs.FullName)" -ForegroundColor Green
-    } else {
-        if (-not $winget) { throw 'F 盘没有 Visual Studio 离线安装器，且准备机找不到 winget。' }
-        $wingetArgs = @('download','--exact','--id','Microsoft.VisualStudio.2022.BuildTools',
-            '--architecture','x64','--download-directory',$dirs.Downloads,
-            '--accept-source-agreements','--accept-package-agreements','--disable-interactivity')
-        & $winget.Source @wingetArgs
-        if ($LASTEXITCODE -ne 0) { throw "winget 下载 Visual Studio Build Tools bootstrapper 失败：$LASTEXITCODE" }
-    }
+$rustcExe = Join-Path $RustToolchainPath 'bin\rustc.exe'
+if (-not (Test-Path -LiteralPath $rustcExe)) {
+    throw "找不到 GNU 宿主 Rust 工具链：$RustToolchainPath。请先运行：rustup toolchain install $toolchainName --profile minimal"
 }
-if (-not (Test-Path -LiteralPath $vsBootstrap)) {
-    $candidate = Get-ChildItem -LiteralPath $dirs.Downloads -Filter '*.exe' -File -Recurse |
-        Where-Object { $_.Name -like 'vs_BuildTools*.exe' -or $_.Name -like 'Visual Studio BuildTools 2022_*.exe' } |
-        Select-Object -First 1
-    if (-not $candidate) { throw "winget 没有保存 VS Build Tools bootstrapper 到 $($dirs.Downloads)" }
-    Copy-Item -LiteralPath $candidate.FullName -Destination $vsBootstrap -Force
+$rustVersion = & $rustcExe -vV 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0 -or $rustVersion -notmatch '(?m)^host: x86_64-pc-windows-gnu\r?$') {
+    throw "Rust 工具链不是 GNU 宿主版本（需要 host: x86_64-pc-windows-gnu）：$rustVersion"
 }
-
-if (-not $SkipVisualStudioLayout) {
-    Step '创建 VS Build Tools 完整离线布局（MSVC x86/x64 + Windows SDK，可能需要数 GB）'
-    $layout = Join-Path $dirs.VisualStudio 'layout'
-    New-Item -ItemType Directory -Path $layout -Force | Out-Null
-    $layoutJsonPath = Join-Path $layout 'Layout.json'
-    $layoutReady = $false
-    if ((Test-Path -LiteralPath (Join-Path $layout 'vs_setup.exe')) -and (Test-Path -LiteralPath $layoutJsonPath)) {
-        try {
-            $layoutSpec = Get-Content -LiteralPath $layoutJsonPath -Raw | ConvertFrom-Json
-            $addList = @($layoutSpec.add)
-            $layoutReady = (($addList -join ';') -match 'Microsoft\.VisualStudio\.Workload\.VCTools') -and
-                (($addList -join ';') -match 'Microsoft\.VisualStudio\.Component\.Windows10SDK\.19041')
-        } catch { $layoutReady = $false }
-    }
-    if ($layoutReady) {
-        Write-Host '复用现有 VS Build Tools 离线布局。' -ForegroundColor Green
-    } else {
-        $layoutArgs = '--layout "{0}" --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --add Microsoft.VisualStudio.Component.Windows10SDK.19041 --lang en-US --quiet --wait' -f $layout
-        $layoutProcess = Start-Process -FilePath $vsBootstrap -ArgumentList $layoutArgs -Wait -PassThru
-        if ($layoutProcess.ExitCode -ne 0) { throw "Visual Studio 离线布局下载失败，退出码 $($layoutProcess.ExitCode)" }
-    }
-    if (-not (Test-Path -LiteralPath (Join-Path $layout 'vs_setup.exe'))) {
-        throw 'VS 离线布局缺少 vs_setup.exe，不能作为完整离线安装介质。'
-    }
-    $layoutSpec = Get-Content -LiteralPath $layoutJsonPath -Raw | ConvertFrom-Json
-    $addList = @($layoutSpec.add) -join ';'
-    if ($addList -notmatch 'Microsoft\.VisualStudio\.Workload\.VCTools' -or
-        $addList -notmatch 'Microsoft\.VisualStudio\.Component\.Windows10SDK\.19041') {
-        throw 'Visual Studio 离线布局元数据未声明 MSVC x86/x64 与 Windows SDK 19041。'
-    }
-} else {
-    Write-Warning '已跳过 VS 离线布局；当前输出不是完整离线包。'
-}
-
-Step '打包本机 Rust stable MSVC 离线工具链'
-$rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
-$toolchainName = 'stable-x86_64-pc-windows-msvc'
-$foundRustc = $inventory | Where-Object { $_.Name -ieq 'rustc.exe' -and $_.FullName -match '\\toolchain\\bin\\rustc\.exe$' } | Select-Object -First 1
-$toolchainPath = $null
-if ($foundRustc) {
-    $candidateRoot = Split-Path -Parent (Split-Path -Parent $foundRustc.FullName)
-    if (Test-Path -LiteralPath (Join-Path $candidateRoot 'bin\rustc.exe')) { $toolchainPath = $candidateRoot }
-}
-if (-not $toolchainPath) {
-    $rustup = Get-Command rustup -ErrorAction SilentlyContinue
-    if ($rustup) {
-        $installed = & $rustup.Source toolchain list 2>$null | Out-String
-        if ($installed -match '(?m)^stable-x86_64-pc-windows-msvc') {
-            $toolchainPath = Join-Path $rustupHome "toolchains\$toolchainName"
-        }
-    }
-}
-if (-not $toolchainPath -or -not (Test-Path -LiteralPath (Join-Path $toolchainPath 'bin\rustc.exe'))) {
-    throw 'F 盘和准备机当前用户目录中都没有可复用的 Rust stable MSVC toolchain。'
-}
-$rustVersion = & (Join-Path $toolchainPath 'bin\rustc.exe') --version 2>&1 | Out-String
-if ($LASTEXITCODE -ne 0 -or $rustVersion -notmatch 'rustc 1\.') { throw "Rust toolchain 验证失败：$rustVersion" }
-Write-Host "复用 Rust toolchain：$toolchainPath ($($rustVersion.Trim()))" -ForegroundColor Green
-$rustZip = Join-Path $dirs.Rust 'rust-stable-msvc-portable.zip'
+Write-Host "复用 Rust GNU toolchain：$RustToolchainPath" -ForegroundColor Green
+Write-Host (($rustVersion -split "`r?`n" | Where-Object { $_ -match '^(rustc|release|host):' }) -join '  ')
+$rustZip = Join-Path $dirs.Rust 'rust-stable-gnu-portable.zip'
 if ((Test-Path -LiteralPath $rustZip) -and (Get-Item -LiteralPath $rustZip).Length -gt 1MB) {
     Write-Host "复用已生成 Rust portable archive：$rustZip" -ForegroundColor Green
 } else {
     $stage = Join-Path $dirs.Rust 'stage'
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     New-Item -ItemType Directory -Path $stage | Out-Null
-    Copy-Item -LiteralPath $toolchainPath -Destination (Join-Path $stage 'rust-toolchain') -Recurse -Force
-    $rustupInit = $inventory | Where-Object { $_.Name -ieq 'rustup-init.exe' } | Select-Object -First 1
-    if ($rustupInit) { Copy-Item -LiteralPath $rustupInit.FullName -Destination (Join-Path $stage 'rustup-init.exe') -Force }
-    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $rustZip -CompressionLevel Optimal
-    Remove-Item -LiteralPath $stage -Recurse -Force
+    try {
+        Copy-Item -LiteralPath $RustToolchainPath -Destination (Join-Path $stage 'rust-toolchain') -Recurse -Force
+        Compress-Archive -Path (Join-Path $stage 'rust-toolchain') -DestinationPath $rustZip -CompressionLevel Optimal -Force
+    } finally {
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Step '清理已废弃的 MSVC / Visual Studio 离线内容'
+foreach ($legacy in @('visual-studio', 'downloads')) {
+    $legacyPath = Join-Path $OutputDir $legacy
+    if (Test-Path -LiteralPath $legacyPath) {
+        Remove-Item -LiteralPath $legacyPath -Recurse -Force
+        Write-Host "已移除：$legacyPath" -ForegroundColor Yellow
+    }
+}
+$legacyRust = Join-Path $dirs.Rust 'rust-stable-msvc-portable.zip'
+if (Test-Path -LiteralPath $legacyRust) {
+    Remove-Item -LiteralPath $legacyRust -Force
+    Write-Host "已移除：$legacyRust" -ForegroundColor Yellow
 }
 
 Step '生成离线包清单与校验值'
 $files = Get-ChildItem -LiteralPath $OutputDir -File -Recurse | Where-Object FullName -NotLike '*\manifest.json'
-    $manifest = [ordered]@{
+$manifest = [ordered]@{
     package = 'WinShell Offline Toolchains'
     architecture = 'x64'
     gcc = 'WinLibs GCC 16.2.0 / MinGW-w64 14 / UCRT'
+    rust = 'stable-x86_64-pc-windows-gnu (portable, GNU-hosted)'
     createdUtc = [DateTime]::UtcNow.ToString('o')
     lean = 'omitted by request'
     tex = 'omitted; use the existing local installation'

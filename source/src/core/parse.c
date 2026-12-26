@@ -27,12 +27,8 @@ static void set_err(char **err, const char *msg) {
 static void redirect_scan(hnd self, arc_visit_fn visit, void *ctx) {
     redirect *r = (redirect *)self;
     if (r->target) visit((hnd)r->target, ctx);
+    if (r->heredoc) visit((hnd)r->heredoc, ctx);
     if (r->next) visit((hnd)r->next, ctx);
-}
-
-static void redirect_dtor(hnd self) {
-    redirect *r = (redirect *)self;
-    if (r->heredoc) xfree(r->heredoc);
 }
 
 static void case_item_scan(hnd self, arc_visit_fn visit, void *ctx) {
@@ -59,28 +55,19 @@ static void cmd_scan(hnd self, arc_visit_fn visit, void *ctx) {
     if (c->case_word) visit((hnd)c->case_word, ctx);
     if (c->items) visit((hnd)c->items, ctx);
     if (c->for_words) visit((hnd)c->for_words, ctx);
-}
-
-static void cmd_dtor(hnd self) {
-    cmd *c = (cmd *)self;
-    if (c->fn_name) xfree(c->fn_name);
-    if (c->for_var) xfree(c->for_var);
-    if (c->arith) xfree(c->arith);
-    if (c->for_init) xfree(c->for_init);
-    if (c->for_cond) xfree(c->for_cond);
-    if (c->for_incr) xfree(c->for_incr);
+    if (c->fn_name) visit((hnd)c->fn_name, ctx);
+    if (c->for_var) visit((hnd)c->for_var, ctx);
+    if (c->arith) visit((hnd)c->arith, ctx);
+    if (c->cond_expr) visit((hnd)c->cond_expr, ctx);
+    if (c->for_init) visit((hnd)c->for_init, ctx);
+    if (c->for_cond) visit((hnd)c->for_cond, ctx);
+    if (c->for_incr) visit((hnd)c->for_incr, ctx);
 }
 
 static void pipeline_scan(hnd self, arc_visit_fn visit, void *ctx) {
     pipeline *p = (pipeline *)self;
-    for (int i = 0; i < p->ncmds; i++)
-        if (p->cmds[i]) visit((hnd)p->cmds[i], ctx);
+    if (p->cmds) visit((hnd)p->cmds, ctx);
     if (p->next) visit((hnd)p->next, ctx);
-}
-
-static void pipeline_dtor(hnd self) {
-    pipeline *p = (pipeline *)self;
-    if (p->cmds) xfree(p->cmds);
 }
 
 static void andor_scan(hnd self, arc_visit_fn visit, void *ctx) {
@@ -99,7 +86,7 @@ static void cmdlist_scan(hnd self, arc_visit_fn visit, void *ctx) {
  */
 cmd *cmd_new(void) {
     cmd *c = arc_new_obj(cmd, ARC_T_CMD);
-    arc_hooks((hnd)c, cmd_dtor, cmd_scan);
+    arc_hooks((hnd)c, NULL, cmd_scan);
     return c;
 }
 
@@ -115,7 +102,7 @@ cmdlist *cmdlist_new(void) {
  */
 redirect *redir_new(void) {
     redirect *r = arc_new_obj(redirect, ARC_T_REDIR);
-    arc_hooks((hnd)r, redirect_dtor, redirect_scan);
+    arc_hooks((hnd)r, NULL, redirect_scan);
     return r;
 }
 
@@ -124,7 +111,8 @@ redirect *redir_new(void) {
  */
 pipeline *pipeline_new(void) {
     pipeline *p = arc_new_obj(pipeline, ARC_T_PIPELINE);
-    arc_hooks((hnd)p, pipeline_dtor, pipeline_scan);
+    arc_hooks((hnd)p, NULL, pipeline_scan);
+    p->cmds = arcarr_new();
     return p;
 }
 
@@ -147,7 +135,7 @@ static int tok_kw(const token *t, const char *kw) {
     if (!t || t->type != T_WORD || !t->w || !t->w->segs) return 0;
     const wseg *s = t->w->segs;
     if (s->kind != SEG_LIT || s->quoted || s->next || !s->text) return 0;
-    return strcmp(s->text, kw) == 0;
+    return strcmp(astr_cstr(s->text), kw) == 0;
 }
 
 /* 判断是否到达输入结尾（EOF token）；空指针也按结尾处理，
@@ -172,9 +160,7 @@ static cmdlist *wrap_single(cmd *c) {
     cmdlist *l = cmdlist_new();
     andor *a = andor_new();
     pipeline *pl = pipeline_new();
-    pl->cmds = (cmd **)xmalloc(sizeof(cmd *));
-    pl->cmds[0] = c;
-    pl->ncmds = 1;
+    arcarr_push(pl->cmds, (hnd)c);
     a->pl = pl;
     l->first = a;
     return l;
@@ -220,7 +206,7 @@ static void take_redirs(token **p, cmd *c, char **err) {
         r->fd = t->fd;
         r->target_fd = t->target_fd;
         if (t->rkind == R_HEREDOC) {
-            if (t->heredoc) r->heredoc = xstrdup(t->heredoc);
+            if (t->heredoc) r->heredoc = arc_retain_as(arc_str, t->heredoc);
             r->hd_quoted = t->hd_quoted;
         } else if (t->rkind != R_DUP) {
             if (!*p || (*p)->type != T_WORD) {
@@ -257,7 +243,7 @@ static cmd *parse_simple(token **p, char **err) {
             r->fd = t->fd;
             r->target_fd = t->target_fd;
             if (t->rkind == R_HEREDOC) {
-                if (t->heredoc) r->heredoc = xstrdup(t->heredoc);
+                if (t->heredoc) r->heredoc = arc_retain_as(arc_str, t->heredoc);
                 r->hd_quoted = t->hd_quoted;
             } else if (t->rkind == R_DUP) {
                 r->target = NULL;
@@ -282,19 +268,7 @@ static cmd *parse_simple(token **p, char **err) {
         t->w = NULL;
         *p = t->next;
         int is_assign = 0;
-        if (c->argc == 0 && w->segs && w->segs->kind == SEG_LIT && !w->segs->quoted) {
-            const char *s = w->segs->text;
-            const char *eq = s ? strchr(s, '=') : NULL;
-            if (eq && eq != s) {
-                is_assign = 1;
-                for (const char *q = s; q < eq; q++)
-                    if (!(isalnum((unsigned char)*q) || *q == '_')) {
-                        is_assign = 0;
-                        break;
-                    }
-                if (!(isalpha((unsigned char)s[0]) || s[0] == '_')) is_assign = 0;
-            }
-        }
+        if (c->argc == 0) is_assign = assign_word_is_assignment(w);
         if (is_assign) {
             append_word(&c->assigns, w);
         } else {
@@ -315,7 +289,15 @@ static cmd *parse_command(token **p, char **err) {
     if (t->type == T_ARITH) {
         cmd *c = cmd_new();
         c->kind = CK_ARITH;
-        c->arith = xstrdup(t->arith ? t->arith : "");
+        astr_set(&c->arith, astr_cstr(t->arith));
+        *p = t->next;
+        if (!*err) take_redirs(p, c, err);
+        return c;
+    }
+    if (t->type == T_COND) {
+        cmd *c = cmd_new();
+        c->kind = CK_COND;
+        astr_set(&c->cond_expr, t->cond ? astr_cstr(t->cond) : "");
         *p = t->next;
         if (!*err) take_redirs(p, c, err);
         return c;
@@ -360,7 +342,7 @@ static cmd *parse_command(token **p, char **err) {
         t->next->next && t->next->next->type == T_RPAREN) {
         cmd *c = cmd_new();
         c->kind = CK_FUNCDEF;
-        c->fn_name = xstrdup(t->w->segs->text);
+        astr_set(&c->fn_name, astr_cstr(t->w->segs->text));
         *p = t->next->next->next;
         while (*p && (*p)->type == T_SEMI) *p = (*p)->next;
         if (*p && ((*p)->type == T_LBRACE || (*p)->type == T_LPAREN)) {
@@ -398,8 +380,6 @@ static cmd *parse_compound(token **p, char **err);
  */
 static pipeline *parse_pipeline(token **p, char **err) {
     pipeline *pl = pipeline_new();
-    int cap = 4;
-    pl->cmds = (cmd **)xmalloc(sizeof(cmd *) * cap);
     int negate = 0;
     if (tok_kw(*p, "!")) {
         negate = 1;
@@ -408,8 +388,7 @@ static pipeline *parse_pipeline(token **p, char **err) {
     cmd *first = parse_compound(p, err);
     if (!first) first = parse_command(p, err);
     if (!first) first = cmd_new();
-    pl->cmds[0] = first;
-    pl->ncmds = 1;
+    arcarr_push(pl->cmds, (hnd)first);
     if (negate) first->negate = 1;
     while (*p && (*p)->type == T_PIPE) {
         *p = (*p)->next;
@@ -417,13 +396,9 @@ static pipeline *parse_pipeline(token **p, char **err) {
             set_err(err, "syntax error near unexpected token `|'");
             break;
         }
-        if (pl->ncmds == cap) {
-            cap *= 2;
-            pl->cmds = (cmd **)xrealloc(pl->cmds, sizeof(cmd *) * cap);
-        }
         cmd *c = parse_compound(p, err);
         if (!c) c = parse_command(p, err);
-        pl->cmds[pl->ncmds++] = c ? c : cmd_new();
+        arcarr_push(pl->cmds, (hnd)(c ? c : cmd_new()));
     }
     return pl;
 }
@@ -535,7 +510,8 @@ static cmd *parse_loop(token **p, char **err, int until) {
 /* Split the header of `for ((init; cond; incr))` on its two top-level
  * semicolons. Parentheses and quotes inside an expression do not count, so
  * `for ((i=0; i<(n); i++))` keeps its pieces intact. */
-static void split_for_header(const char *body, char **init, char **cond, char **incr) {
+static void split_for_header(const char *body, arc_str **init, arc_str **cond,
+                             arc_str **incr) {
     const char *parts[2] = {NULL, NULL};
     size_t lens[2] = {0, 0};
     int found = 0;
@@ -561,14 +537,14 @@ static void split_for_header(const char *body, char **init, char **cond, char **
         }
     }
     if (found < 2) { /* not a three-part header: treat it as a condition only */
-        *init = xstrdup("");
-        *cond = xstrndup(body, strlen(body));
-        *incr = xstrdup("");
+        astr_set(init, "");
+        astr_set(cond, body);
+        astr_set(incr, "");
         return;
     }
-    *init = xstrndup(parts[0], lens[0]);
-    *cond = xstrndup(parts[1], lens[1]);
-    *incr = xstrndup(start, strlen(start));
+    astr_set_n(init, parts[0], lens[0]);
+    astr_set_n(cond, parts[1], lens[1]);
+    astr_set(incr, start);
 }
 
 /* for 语句：支持 `for name in words` 与 `for ((init;cond;incr))`。
@@ -579,7 +555,7 @@ static cmd *parse_for(token **p, char **err) {
     if (*p && (*p)->type == T_ARITH) {
         cmd *c = cmd_new();
         c->kind = CK_FOR;
-        split_for_header((*p)->arith ? (*p)->arith : "", &c->for_init, &c->for_cond,
+        split_for_header(astr_cstr((*p)->arith), &c->for_init, &c->for_cond,
                          &c->for_incr);
         *p = (*p)->next;
         while (*p && (*p)->type == T_SEMI) *p = (*p)->next;
@@ -595,7 +571,7 @@ static cmd *parse_for(token **p, char **err) {
     }
     cmd *c = cmd_new();
     c->kind = CK_FOR;
-    c->for_var = xstrdup((*p)->w->segs ? ((*p)->w->segs->text ? (*p)->w->segs->text : "") : "");
+    astr_set(&c->for_var, (*p)->w->segs ? astr_cstr((*p)->w->segs->text) : "");
     *p = (*p)->next;
     if (tok_kw(*p, "in")) {
         *p = (*p)->next;

@@ -81,10 +81,122 @@ static int audit_append(const char *user, const char *sid, DWORD client_pid,
 }
 
 /* ------------------------------------------------------------ allow list */
-/* %ProgramData%\WinShell\sudoers.txt, one account per line: either a SID
-   (S-1-5-21-...) or a user name. '#' starts a comment. The installer writes the
-   account that owns the installation. */
-static int allow_list_contains(const char *user, const char *sid) {
+/* %ProgramData%\WinShell\sudoers.txt，一行一个条目，# 开头为注释：
+ *   用户名 / DOMAIN\用户名 / 用户名@域 / 账户 SID —— 账户条目；
+ *   %组名 / %DOMAIN\组名 / %S-1-...               —— 组条目。
+ * 组条目只查登录令牌里已启用、非 deny-only 的组，因此域账户的组由 Windows
+ * 在 LogonUser 时展开，本进程不自行查询目录服务。安装程序只写入当前账户的
+ * 名称与 SID；组条目留给管理员按组织需要手动添加。 */
+static int wide_from_utf8(const char *text, wchar_t *out, size_t capacity);
+static int utf8_from_wide(const wchar_t *text, char *out, size_t capacity);
+
+static int is_string_sid(const char *s) {
+    return s && (s[0] == 'S' || s[0] == 's') && s[1] == '-' &&
+           s[2] == '1' && s[3] == '-';
+}
+
+/* 检查令牌的 TokenGroups 中是否存在已启用且不是 deny-only 的目标组。 */
+static int token_has_enabled_group(HANDLE token, PSID target) {
+    if (!token || !target) return 0;
+    DWORD need = 0;
+    GetTokenInformation(token, TokenGroups, NULL, 0, &need);
+    if (need == 0) return 0;
+    TOKEN_GROUPS *groups = (TOKEN_GROUPS *)HeapAlloc(GetProcessHeap(), 0, need);
+    if (!groups) return 0;
+    int found = 0;
+    if (GetTokenInformation(token, TokenGroups, groups, need, &need)) {
+        for (DWORD i = 0; i < groups->GroupCount; i++) {
+            DWORD attr = groups->Groups[i].Attributes;
+            if (!(attr & SE_GROUP_ENABLED)) continue;
+            if (attr & SE_GROUP_USE_FOR_DENY_ONLY) continue;
+            if (EqualSid(groups->Groups[i].Sid, target)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, groups);
+    return found;
+}
+
+/* 解析组条目（entry 已去掉前导 '%'）。名字走 LookupAccountNameW，
+ * 支持本机组、域组和 DOMAIN\组名；SID 直接使用字符串 SID。 */
+static int group_entry_matches(HANDLE token, const char *spec) {
+    if (!token || !spec || !*spec) return 0;
+    if (is_string_sid(spec)) {
+        wchar_t *wsid = NULL;
+        int n = MultiByteToWideChar(CP_UTF8, 0, spec, -1, NULL, 0);
+        if (n <= 0) return 0;
+        wsid = (wchar_t *)HeapAlloc(GetProcessHeap(), 0,
+                                    (size_t)n * sizeof(wchar_t));
+        if (!wsid) return 0;
+        int ok = 0;
+        PSID sid = NULL;
+        if (MultiByteToWideChar(CP_UTF8, 0, spec, -1, wsid, n) > 0 &&
+            ConvertStringSidToSidW(wsid, &sid)) {
+            ok = token_has_enabled_group(token, sid);
+            LocalFree(sid);
+        }
+        HeapFree(GetProcessHeap(), 0, wsid);
+        return ok;
+    }
+    wchar_t wname[256], wdom[256];
+    if (wide_from_utf8(spec, wname, sizeof(wname) / sizeof(wname[0])) != 0)
+        return 0;
+    BYTE sbuf[SECURITY_MAX_SID_SIZE];
+    DWORD slen = sizeof(sbuf), dlen = (DWORD)(sizeof(wdom) / sizeof(wdom[0]));
+    SID_NAME_USE use = SidTypeUnknown;
+    if (!LookupAccountNameW(NULL, wname, (PSID)sbuf, &slen, wdom, &dlen, &use))
+        return 0;
+    if (use != SidTypeGroup && use != SidTypeAlias &&
+        use != SidTypeWellKnownGroup)
+        return 0;
+    return token_has_enabled_group(token, (PSID)sbuf);
+}
+
+/* 取账户 SID 对应的规范名与域，供 sudoers 的 DOMAIN\user 形式匹配。 */
+static void token_account_names(HANDLE token, char *account, size_t ac,
+                                char *domain, size_t dc) {
+    if (account && ac) account[0] = 0;
+    if (domain && dc) domain[0] = 0;
+    if (!token) return;
+    BYTE buffer[512];
+    DWORD needed = 0;
+    if (!GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &needed))
+        return;
+    TOKEN_USER *tu = (TOKEN_USER *)buffer;
+    wchar_t wname[256], wdom[256];
+    DWORD nl = (DWORD)(sizeof(wname) / sizeof(wname[0]));
+    DWORD dl = (DWORD)(sizeof(wdom) / sizeof(wdom[0]));
+    SID_NAME_USE use;
+    if (!LookupAccountSidW(NULL, tu->User.Sid, wname, &nl, wdom, &dl, &use))
+        return;
+    if (account && ac) utf8_from_wide(wname, account, ac);
+    if (domain && dc) utf8_from_wide(wdom, domain, dc);
+}
+
+static int allow_entry_matches(HANDLE token, const char *entry,
+                               const char *user, const char *sid,
+                               const char *account, const char *domain) {
+    if (!entry || !*entry) return 0;
+    if (entry[0] == '%') return group_entry_matches(token, entry + 1);
+    if (sid && *sid && ws_ascii_strcasecmp(entry, sid) == 0) return 1;
+    if (user && *user && ws_ascii_strcasecmp(entry, user) == 0) return 1;
+    if (account && *account && ws_ascii_strcasecmp(entry, account) == 0)
+        return 1;
+    if (domain && *domain && account && *account) {
+        char full[512];
+        snprintf(full, sizeof(full), "%s\\%s", domain, account);
+        if (ws_ascii_strcasecmp(entry, full) == 0) return 1;
+        snprintf(full, sizeof(full), "%s@%s", account, domain);
+        if (ws_ascii_strcasecmp(entry, full) == 0) return 1;
+    }
+    return 0;
+}
+
+static int allow_list_contains(HANDLE token, const char *user,
+                               const char *sid, const char *account,
+                               const char *domain) {
     wchar_t dir[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"ProgramData", dir, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return 0;
@@ -109,11 +221,9 @@ static int allow_list_contains(const char *user, const char *sid) {
             while (end > p && (end[-1] == ' ' || end[-1] == '\t' ||
                                end[-1] == '\r' || end[-1] == '\n'))
                 *--end = 0;
-            if (*p && *p != '#') {
-                if ((user && *user && ws_ascii_strcasecmp(p, user) == 0) ||
-                    (sid && *sid && ws_ascii_strcasecmp(p, sid) == 0))
-                    ok = 1;
-            }
+            if (*p && *p != '#' &&
+                allow_entry_matches(token, p, user, sid, account, domain))
+                ok = 1;
             line = eol ? eol + 1 : NULL;
         }
     }
@@ -856,7 +966,11 @@ static void handle_auth(HANDLE pipe, DWORD client_pid, const ws_el_frame *frame,
 
     char sid[EL_MAX_SID_TEXT] = "";
     user_sid_string(token, sid, sizeof(sid));
-    int allowed = token_is_admin(token) || allow_list_contains(user, sid);
+    char account[256] = "", account_domain[256] = "";
+    token_account_names(token, account, sizeof(account),
+                        account_domain, sizeof(account_domain));
+    int allowed = token_is_admin(token) ||
+                  allow_list_contains(token, user, sid, account, account_domain);
     CloseHandle(token);
     if (!allowed) {
         failure_note(client_pid, 0);
@@ -1001,7 +1115,12 @@ static void serve_connection(HANDLE pipe) {
     DWORD client_session = 0, my_session = 0;
     ProcessIdToSessionId(client_pid, &client_session);
     ProcessIdToSessionId(GetCurrentProcessId(), &my_session);
-    if (client_session != my_session) {
+    /* 安装后的守护进程由计划任务以 SYSTEM 身份启动，Task Scheduler 会把它
+       放在会话 0，而每个 shell 都在交互会话里。以前这里要求两个会话相等，
+       导致装好的守护进程拒绝所有客户端（客户端只看到管道读失败，报“守护
+       进程未运行”）。只有守护进程自己跑在交互会话（开发时手动同会话启动）
+       才需要会话一致；SYSTEM 的会话 0 实例服务所有本地交互会话。 */
+    if (my_session != 0 && client_session != my_session) {
         log_line(L"daemon: refusing a client from session %lu", (unsigned long)client_session);
         return;
     }
@@ -1176,49 +1295,171 @@ static int test_constant_time(void) {
     return constant_time_equal(a, b, 4) == 1 && constant_time_equal(a, c, 4) == 0;
 }
 
-static int test_allow_list(void) {
+static int write_allow_file(const wchar_t *target, const char *text) {
+    HANDLE f = CreateFileW(target, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD wrote = 0;
+    int written = WriteFile(f, text, (DWORD)strlen(text), &wrote, NULL) == TRUE &&
+                  wrote == strlen(text);
+    CloseHandle(f);
+    return written;
+}
+
+static int prepare_allow_test(const wchar_t *leaf, wchar_t *root, size_t root_cap,
+                              wchar_t *target, size_t target_cap) {
     wchar_t temp[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"TEMP", temp, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return 0;
-    if (wcslen(temp) + 40 >= MAX_PATH) return 0;
-
-    /* allow_list_contains reads %ProgramData%, so point ProgramData at TEMP for
-       the duration of this check and restore it afterwards */
-    wchar_t root[MAX_PATH];
-    ws_wcscpy(root, MAX_PATH, temp);
-    ws_wcscat(root, MAX_PATH, L"\\winshell-sudoers-test");
+    if (wcslen(temp) + wcslen(leaf) + 32 >= root_cap) return 0;
+    ws_wcscpy(root, root_cap, temp);
+    ws_wcscat(root, root_cap, leaf);
     wchar_t folder[MAX_PATH];
     ws_wcscpy(folder, MAX_PATH, root);
     ws_wcscat(folder, MAX_PATH, L"\\WinShell");
     CreateDirectoryW(root, NULL);
     CreateDirectoryW(folder, NULL);
-    wchar_t target[MAX_PATH];
-    ws_wcscpy(target, MAX_PATH, folder);
-    ws_wcscat(target, MAX_PATH, L"\\sudoers.txt");
+    ws_wcscpy(target, target_cap, folder);
+    ws_wcscat(target, target_cap, L"\\sudoers.txt");
+    return 1;
+}
 
-    const char *text = "# test\n  S-1-5-21-9-9  \ntester\r\n";
-    HANDLE f = CreateFileW(target, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) {
-        RemoveDirectoryW(folder);
-        RemoveDirectoryW(root);
+static void cleanup_allow_test(const wchar_t *root, const wchar_t *target) {
+    wchar_t folder[MAX_PATH];
+    ws_wcscpy(folder, MAX_PATH, root);
+    ws_wcscat(folder, MAX_PATH, L"\\WinShell");
+    DeleteFileW(target);
+    RemoveDirectoryW(folder);
+    RemoveDirectoryW(root);
+}
+
+static int test_allow_list(void) {
+    wchar_t root[MAX_PATH], target[MAX_PATH];
+    if (!prepare_allow_test(L"\\winshell-sudoers-test", root, MAX_PATH,
+                            target, MAX_PATH))
+        return 0;
+
+    const char *text = "# test\n  S-1-5-21-9-9  \ntester\r\n"
+                       "CONTOSO\\alice\nbob@example.test\n";
+    if (!write_allow_file(target, text)) {
+        cleanup_allow_test(root, target);
         return 0;
     }
-    DWORD wrote = 0;
-    int written = WriteFile(f, text, (DWORD)strlen(text), &wrote, NULL) == TRUE;
-    CloseHandle(f);
-    if (!written) return 0;
+
+    /* allow_list_contains reads %ProgramData%, so point ProgramData at TEMP for
+       the duration of this check and restore it afterwards */
+    wchar_t saved[MAX_PATH];
+    DWORD saved_len = GetEnvironmentVariableW(L"ProgramData", saved, MAX_PATH);
+    SetEnvironmentVariableW(L"ProgramData", root);
+    int ok = allow_list_contains(NULL, "tester", "S-1-5-21-0", NULL, NULL) == 1 &&
+             allow_list_contains(NULL, "TESTER", "S-1-5-21-0", NULL, NULL) == 1 &&
+             allow_list_contains(NULL, "other", "S-1-5-21-9-9", NULL, NULL) == 1 &&
+             /* 规范账户名 + 域（DOMAIN\user）与 UPN 形式 */
+             allow_list_contains(NULL, "alice", "S-1-5-21-0",
+                                 "alice", "CONTOSO") == 1 &&
+             allow_list_contains(NULL, "bob", "S-1-5-21-0",
+                                 "bob", "example.test") == 1 &&
+             /* 没有组令牌时，% 条目不能被当成普通账户名 */
+             allow_list_contains(NULL, "%S-1-5-21-9-9", "S-1-5-21-0",
+                                 NULL, NULL) == 0 &&
+             allow_list_contains(NULL, "other", "S-1-5-21-0", NULL, NULL) == 0;
+    if (saved_len) SetEnvironmentVariableW(L"ProgramData", saved);
+    cleanup_allow_test(root, target);
+    return ok;
+}
+
+static int test_group_allow(void) {
+    wchar_t root[MAX_PATH], target[MAX_PATH];
+    if (!prepare_allow_test(L"\\winshell-sudoers-group-test", root, MAX_PATH,
+                            target, MAX_PATH))
+        return 0;
+    HANDLE token = NULL;
+    BYTE *buf = NULL;
+    int ok = 0;
+    char gsid[EL_MAX_SID_TEXT] = "";
+    char gname[512] = "";
+    char text[1536];
+    text[0] = 0;
+    const char *bogus = "S-1-5-21-0-0-0-9999";
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) goto done;
+    DWORD need = 0;
+    GetTokenInformation(token, TokenGroups, NULL, 0, &need);
+    if (need == 0) goto done;
+    buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, need);
+    if (!buf) goto done;
+    int have_sid = 0;
+    if (GetTokenInformation(token, TokenGroups, buf, need, &need)) {
+        TOKEN_GROUPS *groups = (TOKEN_GROUPS *)buf;
+        for (DWORD i = 0; i < groups->GroupCount; i++) {
+            DWORD attr = groups->Groups[i].Attributes;
+            if (!(attr & SE_GROUP_ENABLED)) continue;
+            if (attr & SE_GROUP_USE_FOR_DENY_ONLY) continue;
+            LPWSTR str = NULL;
+            if (!ConvertSidToStringSidW(groups->Groups[i].Sid, &str)) continue;
+            if (utf8_from_wide(str, gsid, sizeof(gsid)) != 0) {
+                LocalFree(str);
+                continue;
+            }
+            LocalFree(str);
+            have_sid = 1;
+            /* 尽量给同一组再构造一个 DOMAIN\组名 条目；若名字不能反查回同一
+                SID（本地化/别名等）就只用 SID 形式，避免把环境差异当代码错。 */
+            wchar_t wname[256], wdom[256];
+            DWORD nl = (DWORD)(sizeof(wname) / sizeof(wname[0]));
+            DWORD dl = (DWORD)(sizeof(wdom) / sizeof(wdom[0]));
+            SID_NAME_USE use;
+            if (LookupAccountSidW(NULL, groups->Groups[i].Sid, wname, &nl,
+                                  wdom, &dl, &use)) {
+                char name[256] = "", dom[256] = "";
+                if (utf8_from_wide(wname, name, sizeof(name)) == 0) {
+                    if (utf8_from_wide(wdom, dom, sizeof(dom)) != 0) dom[0] = 0;
+                    if (dom[0])
+                        snprintf(gname, sizeof(gname), "%s\\%s", dom, name);
+                    else
+                        snprintf(gname, sizeof(gname), "%s", name);
+                    wchar_t wcheck[512], wdom2[256];
+                    BYTE sbuf[SECURITY_MAX_SID_SIZE];
+                    DWORD sl = sizeof(sbuf);
+                    DWORD dl2 = (DWORD)(sizeof(wdom2) / sizeof(wdom2[0]));
+                    SID_NAME_USE use2;
+                    if (wide_from_utf8(gname, wcheck,
+                                       sizeof(wcheck) / sizeof(wcheck[0])) != 0 ||
+                        !LookupAccountNameW(NULL, wcheck, (PSID)sbuf, &sl,
+                                            wdom2, &dl2, &use2) ||
+                        !EqualSid((PSID)sbuf, groups->Groups[i].Sid))
+                        gname[0] = 0;
+                }
+            }
+            break;
+        }
+    }
+    if (!have_sid) goto done;
+
+    if (gname[0])
+        snprintf(text, sizeof(text), "%%%s\n%%%s\n# %%%s\n%%%s\n",
+                 gsid, gname, gsid, bogus);
+    else
+        snprintf(text, sizeof(text), "%%%s\n# %%%s\n%%%s\n",
+                 gsid, gsid, bogus);
+    if (!write_allow_file(target, text)) goto done;
 
     wchar_t saved[MAX_PATH];
     DWORD saved_len = GetEnvironmentVariableW(L"ProgramData", saved, MAX_PATH);
     SetEnvironmentVariableW(L"ProgramData", root);
-    int ok = allow_list_contains("tester", "S-1-5-21-0") == 1 &&
-             allow_list_contains("other", "S-1-5-21-9-9") == 1 &&
-             allow_list_contains("other", "S-1-5-21-0") == 0;
+    int matched = allow_list_contains(token, "other", "S-1-5-21-0", "", "") == 1;
+    /* 去掉有效组条目、只留注释掉的组、不存在的组名与不存在 SID，必须不匹配 */
+    snprintf(text, sizeof(text),
+             "# %%%s\n%%__WinShell_NoSuchGroup_9f3c__\n%%%s\n", gsid, bogus);
+    int denied = write_allow_file(target, text) &&
+                 allow_list_contains(token, "other", "S-1-5-21-0", "", "") == 0;
     if (saved_len) SetEnvironmentVariableW(L"ProgramData", saved);
-    DeleteFileW(target);
-    RemoveDirectoryW(folder);
-    RemoveDirectoryW(root);
+    ok = matched && denied;
+
+done:
+    if (buf) HeapFree(GetProcessHeap(), 0, buf);
+    if (token) CloseHandle(token);
+    cleanup_allow_test(root, target);
     return ok;
 }
 
@@ -1232,6 +1473,7 @@ static int selftest(void) {
         { "sessions", test_sessions },
         { "token compare", test_constant_time },
         { "allow list", test_allow_list },
+        { "group allow", test_group_allow },
     };
     int passed = 0;
     int total = (int)(sizeof(checks) / sizeof(checks[0]));

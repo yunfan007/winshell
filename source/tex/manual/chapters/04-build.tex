@@ -2,12 +2,12 @@
 
 \section{环境准备}
 
-C 主程序与守护进程只使用 GCC/MinGW-w64，不再使用 MSVC 的 C 编译器。需要：
+C 主程序与守护进程使用 GCC/MinGW-w64；Rust 安装程序同样只走 GCC 工具链，不再依赖 MSVC、Visual Studio 或 Windows SDK。需要：
 
 \begin{enumerate}
   \item \textbf{WinLibs GCC 16.2 / MinGW-w64 14 / UCRT}（x86\_64 目标），提供 \code{gcc.exe} 与资源编译器 \code{windres.exe}；
   \item \textbf{PowerShell 7}（\code{pwsh}），\file{build.ps1} 依赖 7.x 的语法；
-  \item 仅构建 Rust 安装程序时还需要 \textbf{Rust stable MSVC} 与 \textbf{Visual Studio Build Tools / Windows SDK}（作为 Rust MSVC 的链接器与 \code{rc.exe}）；只编 C 主程序不需要 VS。
+  \item 仅构建 Rust 安装程序时还需要 \textbf{GNU 宿主 Rust 工具链} \code{stable-x86\_64-pc-windows-gnu}（\file{installer/rust-toolchain.toml} 已固定该工具链）；链接器直接调用 GCC，资源编译调用 \code{windres}，不需要 Visual Studio Build Tools 或 Windows SDK。
 \end{enumerate}
 
 最省事的是直接安装项目随附的离线工具包（见第 \ref{sec:offline} 节）。装好后可在新的 PowerShell 7 会话里验证：
@@ -16,6 +16,7 @@ C 主程序与守护进程只使用 GCC/MinGW-w64，不再使用 MSVC 的 C 编�
 gcc --version        # 需要 GCC 16.x
 gcc -dumpmachine     # 应为 x86_64-w64-mingw32
 windres --version
+rustc -vV           # 仅构建安装程序时需要；host 应为 x86_64-pc-windows-gnu
 pwsh -v              # 需要 7.x
 \end{shellcode}
 
@@ -39,8 +40,8 @@ pwsh -NoProfile -File .\build.ps1
 \toprule
 \textbf{产物} & \textbf{体积} & \textbf{说明} \\
 \midrule
-\file{build/winshell.exe} & 约 0.94 MiB（985,120 B） & 主程序，C23 + LTO，含图标与 \code{VERSIONINFO}，链接 6 个系统库 \\
-\file{build/winshelld.exe} & 223,648 B & 提权守护进程，独立 \code{main()}，只进自身源码 \\
+\file{build/winshell.exe} & 约 1.34 MiB（1,407,372 B） & 主程序，C23 + LTO，含图标、\code{VERSIONINFO}、行编辑器与 TAB 补全，链接 6 个系统库 \\
+\file{build/winshelld.exe} & 230,766 B & 提权守护进程，独立 \code{main()}，只进自身源码 \\
 \file{build/obj/*.o} & — & GCC 目标文件与 \file{app.o}/\file{daemon-resource.o}，可安全删除 \\
 \bottomrule
 \end{tabularx}
@@ -139,7 +140,7 @@ gcc -static -static-libgcc -flto -fuse-linker-plugin -municode `
 图标不是“随便放个 ico”，它涉及三个容易踩的坑，全部已在脚本里处理：
 
 \begin{enumerate}
-  \item \warn{资源编译器要能找到资源文件}。主程序构建时工作目录就是 \file{source}，\code{windres} 接收 \code{assets/app.rc} 与 \code{assets/daemon.rc} 的相对路径；Rust 侧仍把 \code{.rc}、\code{.ico}、\code{.res} 复制到 \code{\%TEMP\%\textbackslash winshell-installer-res} 后再调用 Windows SDK 的 \code{rc.exe}，避免非 ASCII 路径问题。
+  \item \warn{资源编译器要能找到资源文件}。主程序构建时工作目录就是 \file{source}，\code{windres} 接收 \code{assets/app.rc} 与 \code{assets/daemon.rc} 的相对路径；Rust 侧把 \code{.rc}、\code{.ico}、\code{.manifest} 复制到 \code{\%TEMP\%\textbackslash winshell-installer-res} 后再调用 GCC 工具链自带的 \code{windres.exe}（\code{--target=pe-x86-64}、\code{--output-format=coff} 生成 64 位 COFF 目标文件），避免非 ASCII 路径问题。GNU ld 自带的默认 \texttt{asInvoker} 清单与自定义清单在 \code{.rsrc} 合并时会给出 \code{multiple non-default manifests} 警告，最终采用自定义清单（\code{requireAdministrator} 与 PerMonitorV2 均生效），该警告可忽略。
   \item \warn{.rc 里的反斜杠要写两个}。写成 \code{"assets\textbackslash icon.ico"} 会被资源编译器当成 C 转义，\code{\textbackslash t}、\code{\textbackslash n} 直接吃掉字符，实际路径变成 \code{Localemp} 之类，报错信息还极具误导性。
   \item \warn{资源 id 必须是数字}。写成 \code{APPICON ICON ...} 虽然能编进去，但资源管理器“详细信息”页读不到版本块；统一用 \code{1 ICON} 与 \code{1 VERSIONINFO}。
 \end{enumerate}
@@ -155,11 +156,13 @@ python .\scripts\make_icon.py
 \section{构建安装程序}
 
 \begin{shellcode}
-cd installer
-cargo build --release --offline
+cd .\source
+pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 \end{shellcode}
 
-安装程序仍是 Rust + egui，目标为 Rust stable MSVC，因此需要 Visual Studio Build Tools 与 Windows SDK 提供链接器和 \code{rc.exe}；离线工具包保留它们只为此。依赖（\file{eframe}/\file{egui} 0.29、\file{winreg} 0.56、\file{windows-sys} 0.61）已在本机 cargo 缓存里，因此可以离线构建；首次在别的机器上构建需要去掉 \code{--offline} 让它拉取。\file{build.rs} 在编译期做两件事：把 64×64 RGBA 转成 Rust 常量（\code{include\_bytes!}），以及生成 \code{.rc}、调 \code{rc.exe}、通过 \code{cargo:rustc-link-arg-bins} 把 \code{.res} 塞给链接器。它同时用 \code{include\_bytes!} 内嵌 \file{source/build/winshell.exe} 与 \file{source/build/winshelld.exe}，所以必须先完成 GCC 的 C 构建再编安装器。产物 \file{installer/target/release/winshell-installer.exe} 打包为 \file{build/winshell-1.1.0-setup.exe}，可单文件分发。界面的刻度、色板与实测对比度另见《工程手册》第 6 章。
+安装程序仍是 Rust + egui，但目标改为 GNU 宿主工具链 \code{stable-x86\_64-pc-windows-gnu}（由 \file{installer/rust-toolchain.toml} 固定），链接器为目标为 MinGW-w64 的 \code{gcc}，资源编译器为 \code{windres}；不再需要 Visual Studio Build Tools、Windows SDK 或 \code{rc.exe}。依赖（\file{eframe}/\file{egui} 0.29、\file{winreg} 0.56、\file{windows-sys} 0.61）首次在联网机器上构建时由 cargo 拉取，之后可以用 \code{--offline} 复用缓存；GNU 目标需要 cargo 缓存中的 \file{winapi-x86_64-pc-windows-gnu} 导入库 crate。\file{build.rs} 在编译期做三件事：把 64×64 RGBA 转成 Rust 常量（\code{include\_bytes!}）；生成声明了 \code{requireAdministrator} 与 PerMonitorV2 DPI 的 \file{installer.manifest}，在 \code{.rc} 里以资源 ID 24 引用，使双击安装程序即请求管理员权限；用 \code{windres} 把资源编译为 COFF 目标文件并通过 \code{cargo:rustc-link-arg-bins} 交给链接器。它同时用 \code{include\_bytes!} 内嵌 \file{source/build/winshell.exe} 与 \file{source/build/winshelld.exe}，所以必须先完成 GCC 的 C 构建再编安装器。
+
+GNU 工具链的 \code{dlltool} 无法在含中文等非 ASCII 字符的输出路径上创建导入库，因此 \file{build-menu.ps1} 会把 \code{CARGO\_TARGET\_DIR} 指向纯 ASCII 目录（\wpath{\%LOCALAPPDATA\%\textbackslash WinShell\textbackslash cargo-target} 的 8.3 短路径，必要时退回 \code{\%TEMP\%}），源码目录本身留在任意位置都可以。直接运行 \code{cargo build --release --locked} 时源码路径须为纯 ASCII。产物从该 target 目录取出并打包为 \file{build/winshell-1.2.0-setup.exe}，可单文件分发。界面的刻度、色板与实测对比度另见《工程手册》第 6 章。
 
 \section{构建配置矩阵}
 
@@ -194,13 +197,16 @@ WinLibs GCC 的发行包不包含 \file{libasan} 等 sanitizer 运行库，因�
 \code{windres was not found} & GCC 目录下缺少 \file{windres.exe}，或 PATH 指向了不完整的工具链；重新解压离线 GCC 归档 \\
 链接时报 \code{undefined reference to ...} & 确认链接阶段带上了 \file{-ladvapi32 -lbcrypt -luser32 -lshell32 -lole32 -lversion}，且工作目录是 \file{source} \\
 \code{-fanalyzer} 报出大量路径告警 & 这是 analyze 配置的正常输出；看具体文件与行号，不影响 release/debug 构建 \\
+\code{dlltool could not create import library ... No such file or directory} & 项目位于含中文等非 ASCII 字符的路径下，GNU \code{dlltool} 处理不了该输出路径；用 \file{build-menu.ps1} 构建（自动改用 ASCII 的 \code{CARGO\_TARGET\_DIR}），或把源码放到纯 ASCII 路径下 \\
+\code{linker stderr: ... .rsrc merge failure: multiple non-default manifests} & GNU ld 自带的默认 \texttt{asInvoker} 清单与安装器自定义清单合并时的提示；最终生效的是 \code{requireAdministrator} + PerMonitorV2 清单，可忽略 \\
+\code{需要 GNU Rust 工具链：rustup toolchain install stable-x86\_64-pc-windows-gnu} & 当前 \code{rustc} 不是 GNU 宿主版本；安装 GNU 工具链或运行离线 \file{install-toolchains.ps1} \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 \section{离线工具链包}\label{sec:offline}
 
-\file{source/toolchains} 同时包含准备脚本、安装脚本与 \file{offline-toolchains} 介质目录。离线包范围是 PowerShell 7 x64、WinLibs GCC 16.2 / MinGW-w64 14 / UCRT（含 7-Zip 解压器）、Visual Studio Build Tools + Windows SDK 离线布局（仅 Rust MSVC 安装器需要）以及 Rust stable MSVC portable 归档；不包含 Lean，也不会下载或改动 TeX。完整性由 \file{manifest.json} 中的 SHA-256 清单校验。
+\file{source/toolchains} 同时包含准备脚本、安装脚本与 \file{offline-toolchains} 介质目录。离线包范围是 PowerShell 7 x64、WinLibs GCC 16.2 / MinGW-w64 14 / UCRT（含 7-Zip 解压器）以及 GNU 宿主 Rust 工具链 \code{stable-x86\_64-pc-windows-gnu} 的 portable 归档（约 450 MB，解压后含 \code{rustc} 与 \code{cargo}）；不包含任何 Visual Studio / MSVC / Windows SDK 内容，不包含 Lean，也不会下载或改动 TeX。完整性由 \file{manifest.json} 中的 SHA-256 清单校验。准备脚本会复用已有归档或在联网机器上下载，并把已安装的 GNU Rust 工具链打成 portable ZIP，同时清理旧的 Visual Studio 与 MSVC 归档。
 
 在联网准备机上运行 \file{prepare-offline-toolchains.ps1}，在目标机上先检查再安装：
 

@@ -6,12 +6,13 @@
  * 注意点
  *   - xargs 的引号/反斜杠解析必须与 GNU 一致：默认按空白切分、支持单双引号
  *     与反斜杠转义，-0 与 -d 则完全不做引号处理；
- *   - fmt 用动态规划做断行，目标宽度是最优代价，不保证与 GNU 的贪心逐字节
- *     相同（手册已标注）；
+ *   - fmt 按 GNU coreutils fmt.c 的代价模型（行宽偏差、相邻行差、行数、标点与
+ *     孤寡行代价）做动态规划断行；
  *   - column/comm 需要先把输入读完才能对齐，内存占用与输入成正比。
  * ==========================================================================*/
 #include "shell.h"
 #include <ctype.h>
+#include <limits.h>
 
 /* ------------------------------------------------------------------ xargs */
 
@@ -147,10 +148,44 @@ static void xargs_split_lines(const char *data, size_t len, strvec *out) {
  * 用法：xargs [-0] [-n N] 命令...
  * 要点：默认按空白切分并处理引号与反斜杠。
  */
+static void xargs_truncate_eof(strvec *v, const char *eof_str) {
+    if (!eof_str || !*eof_str) return;
+    for (size_t i = 0; i < v->count; i++) {
+        if (strcmp(v->items[i], eof_str) == 0) {
+            for (size_t j = i; j < v->count; j++) {
+                xfree(v->items[j]);
+                v->items[j] = NULL;
+            }
+            v->count = i;
+            return;
+        }
+    }
+}
+
+static int xargs_decode_delim(const char *v) {
+    if (v[0] == '\\' && v[1] && !v[2]) {
+        switch (v[1]) {
+        case 'n': return '\n';
+        case 't': return '\t';
+        case 'r': return '\r';
+        case '0': return '\0';
+        case '\\': return '\\';
+        case 'a': return '\a';
+        case 'b': return '\b';
+        case 'f': return '\f';
+        case 'v': return '\v';
+        default: return (unsigned char)v[1];
+        }
+    }
+    if (v[1]) return -1;
+    return (unsigned char)v[0];
+}
+
 int applet_xargs(int argc, char **argv) {
     int nul = 0, batch = 0, run_empty = 1, delim = 0, line_max = 0;
     const char *repl = NULL;
     const char *infile = NULL;
+    const char *eof_str = NULL;
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -197,17 +232,28 @@ int applet_xargs(int argc, char **argv) {
             nul = 1;
             continue;
         }
+        if (strncmp(a, "-E", 2) == 0) {
+            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!v) {
+                errf("xargs: option requires an argument -- 'E'\n");
+                return 2;
+            }
+            eof_str = v;
+            continue;
+        }
         if (strncmp(a, "-d", 2) == 0) {
             const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
             if (!v || !*v) {
                 errf("xargs: option requires an argument -- 'd'\n");
                 return 2;
             }
-            if (v[1]) {
+            int d = xargs_decode_delim(v);
+            if (d < 0) {
                 errf("xargs: multi-character delimiter '%s'\n", v);
                 return 2;
             }
-            delim = (unsigned char)v[0];
+            delim = d;
+            if (delim == 0) nul = 1; /* -d '\0' 等价于按 NUL 切分 */
             continue;
         }
         if (strcmp(a, "-r") == 0 || strcmp(a, "--no-run-if-empty") == 0) {
@@ -275,6 +321,7 @@ int applet_xargs(int argc, char **argv) {
     }
     if (repl) xargs_split_lines(in.data ? in.data : "", in.len, &items);
     else xargs_split(in.data ? in.data : "", in.len, nul, delim, &items);
+    xargs_truncate_eof(&items, eof_str);
     /* -L：每个命令最多吃 N 行输入（先把词按行分组再执行） */
     if (line_max > 0 && !repl) {
         strvec lines;
@@ -294,6 +341,7 @@ int applet_xargs(int argc, char **argv) {
             strvec words;
             sv_init(&words);
             xargs_split(chunk.data ? chunk.data : "", chunk.len, nul, delim, &words);
+            xargs_truncate_eof(&words, eof_str);
             sb_free(&chunk);
             if (words.count) {
                 int st = xargs_run(&base, &words, 0, words.count);
@@ -375,11 +423,34 @@ static char paste_delim_at(const char *delims, size_t len, size_t pos) {
     return delims[pos % len];
 }
 
-static void paste_load(const char *path, strvec *lines) {
+static void paste_load(const char *path, strvec *lines, int zero) {
     size_t len = 0;
     char *data = read_file_all("paste", path, &len);
     if (!data) return;
-    split_lines(data, len, lines);
+    if (zero) {
+        size_t start = 0;
+        for (size_t k = 0; k < len; k++) {
+            if (data[k] == '\0') {
+                if (k > start) {
+                    char *s = (char *)xmalloc(k - start + 1);
+                    memcpy(s, data + start, k - start);
+                    s[k - start] = '\0';
+                    sv_push_own(lines, s);
+                } else {
+                    sv_push(lines, "");
+                }
+                start = k + 1;
+            }
+        }
+        if (start < len) {
+            char *s = (char *)xmalloc(len - start + 1);
+            memcpy(s, data + start, len - start);
+            s[len - start] = '\0';
+            sv_push_own(lines, s);
+        }
+    } else {
+        split_lines(data, len, lines);
+    }
     xfree(data);
 }
 
@@ -391,7 +462,7 @@ int applet_paste(int argc, char **argv) {
     const char *spec = "\t";
     char *delims = NULL;
     size_t ndelim = 1;
-    int serial = 0, i = 1;
+    int serial = 0, zero = 0, i = 1;
     for (; i < argc; i++) {
         if (argv[i][0] == '-' && argv[i][1] == '-') {
             if (strcmp(argv[i], "--") == 0) {
@@ -400,6 +471,10 @@ int applet_paste(int argc, char **argv) {
             }
             if (strcmp(argv[i], "--serial") == 0) {
                 serial = 1;
+                continue;
+            }
+            if (strcmp(argv[i], "--zero-terminated") == 0) {
+                zero = 1;
                 continue;
             }
             if (strcmp(argv[i], "--delimiters") == 0 && i + 1 < argc) {
@@ -418,6 +493,10 @@ int applet_paste(int argc, char **argv) {
             for (const char *p = argv[i] + 1; *p; p++) {
                 if (*p == 's') {
                     serial = 1;
+                    continue;
+                }
+                if (*p == 'z') {
+                    zero = 1;
                     continue;
                 }
                 if (*p == 'd') {
@@ -448,9 +527,21 @@ int applet_paste(int argc, char **argv) {
     }
     /* 多个 "-" 共用一个 stdin：按操作数顺序轮流取行（GNU 的行为），
        不能各自读一遍——第二次读只会得到 EOF */
+    /* GNU paste 先打开全部操作数再输出；有文件打不开时不得吐出部分结果 */
+    for (int k = 0; k < nfiles; k++) {
+        const char *fname = (i + k < argc) ? argv[i + k] : "-";
+        if (strcmp(fname, "-") == 0) continue;
+        HANDLE h;
+        if (fs_open_read(fname, &h) < 0) {
+            errf("paste: %s: %s\n", fname, ws_strerror());
+            xfree(delims);
+            return 1;
+        }
+        if (h != ws_io->in) fs_close(h);
+    }
     strvec stdin_all;
     sv_init(&stdin_all);
-    if (ndash > 0) paste_load("-", &stdin_all);
+    if (ndash > 0) paste_load("-", &stdin_all, zero);
     strvec *sets = (strvec *)xcalloc((size_t)nfiles, sizeof(strvec));
     int dash_seen = 0;
     for (int k = 0; k < nfiles; k++) {
@@ -466,7 +557,7 @@ int applet_paste(int argc, char **argv) {
             }
             continue;
         }
-        paste_load(fname, &sets[k]);
+        paste_load(fname, &sets[k], zero);
         if (sets[k].count == 0 && !ws_file_exists(fname)) rc = 1;
     }
     sv_free(&stdin_all);
@@ -481,7 +572,8 @@ int applet_paste(int argc, char **argv) {
                 }
                 out(sets[k].items[l]);
             }
-            out("\n");
+            if (zero) io_write(ws_io, 0, "\0", 1);
+            else out("\n");
         }
     } else {
         size_t max = 0;
@@ -496,7 +588,8 @@ int applet_paste(int argc, char **argv) {
                 }
                 if (l < sets[k].count) out(sets[k].items[l]);
             }
-            out("\n");
+            if (zero) io_write(ws_io, 0, "\0", 1);
+            else out("\n");
         }
     }
     for (int k = 0; k < nfiles; k++) sv_free(&sets[k]);
@@ -513,6 +606,7 @@ int applet_paste(int argc, char **argv) {
 
 int applet_comm(int argc, char **argv) {
     int show[3] = {1, 1, 1};
+    const char *outdelim = "\t";
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -520,6 +614,18 @@ int applet_comm(int argc, char **argv) {
         if (strcmp(a, "--") == 0) {
             i++;
             break;
+        }
+        if (strncmp(a, "--output-delimiter=", 19) == 0) {
+            outdelim = a + 19;
+            continue;
+        }
+        if (strcmp(a, "--output-delimiter") == 0) {
+            if (i + 1 >= argc) {
+                errf("comm: option '--output-delimiter' requires an argument\n");
+                return 1;
+            }
+            outdelim = argv[++i];
+            continue;
         }
         for (const char *p = a + 1; *p; p++) {
             if (*p == '1') show[0] = 0;
@@ -549,8 +655,8 @@ int applet_comm(int argc, char **argv) {
     xfree(da);
     xfree(db);
     /* GNU pads a line by the number of preceding columns it actually prints, so
-       `comm -12` emits the common lines with no leading tabs at all */
-    static const char pad3[] = "\t\t";
+       `comm -12` emits the common lines with no prefix at all; each suppressed
+       column's separator is replaced by --output-delimiter as a whole string. */
     size_t pad2 = show[0] ? 1 : 0;
     size_t pad3n = (show[0] ? 1 : 0) + (show[1] ? 1 : 0);
     size_t x = 0, y = 0;
@@ -580,14 +686,14 @@ int applet_comm(int argc, char **argv) {
             x++;
         } else if (cmp > 0) {
             if (show[1]) {
-                for (size_t t = 0; t < pad2; t++) out("\t");
+                for (size_t t = 0; t < pad2; t++) out(outdelim);
                 out(b.items[y]);
                 out("\n");
             }
             y++;
         } else {
             if (show[2]) {
-                for (size_t t = 0; t < pad3n; t++) out("\t");
+                for (size_t t = 0; t < pad3n; t++) out(outdelim);
                 out(a.items[x]);
                 out("\n");
             }
@@ -602,107 +708,267 @@ int applet_comm(int argc, char **argv) {
 
 /* -------------------------------------------------------------------- fmt */
 
-/* GNU fmt 不是贪心填行：它在一段文字上做代价最优的断行，行宽尽量贴近 goal
-   （默认 93% 的 width），且任何行都不得超过 width。这里用动态规划求同样的最优解。 */
-static long long fmt_cost(int len, int goal) {
-    long long d = (long long)len - goal;
-    return d * d;
+/* GNU fmt 不是贪心填行：它在一段文字上做代价最优的断行，同时惩罚行偏离 goal、
+   相邻行长度差（raggedness）、过多行数、句中断行与孤行/寡行。这里按 GNU fmt.c
+   的代价模型实现同样的动态规划（见 coreutils src/fmt.c 的 fmt_paragraph/line_cost/
+   base_cost），输入按单个空格分隔时与 GNU 逐字节一致。 */
+typedef struct {
+    const char *text;
+    int len;
+    int space; /* 此词后面的空格数 */
+    unsigned paren : 1; /* 以开括号/引号开头 */
+    unsigned period : 1; /* 以 [.?!][])"']* 结尾 */
+    unsigned punct : 1; /* 以标点结尾 */
+    unsigned final : 1; /* 句尾 */
+} fmtword;
+
+typedef struct {
+    char **items;
+    int *spaces;
+    unsigned char *finals;
+    size_t count, cap;
+} fmtpara;
+
+static void fp_init(fmtpara *p) { memset(p, 0, sizeof(*p)); }
+
+static void fp_push(fmtpara *p, char *word, int space, unsigned char final) {
+    if (p->count == p->cap) {
+        p->cap = p->cap ? p->cap * 2 : 16;
+        p->items = (char **)xrealloc(p->items, p->cap * sizeof(char *));
+        p->spaces = (int *)xrealloc(p->spaces, p->cap * sizeof(int));
+        p->finals = (unsigned char *)xrealloc(p->finals, p->cap * sizeof(unsigned char));
+    }
+    p->items[p->count] = word;
+    p->spaces[p->count] = space;
+    p->finals[p->count] = final;
+    p->count++;
 }
 
-static void fmt_emit_line(strvec *words, size_t from, size_t to) {
+static void fp_clear(fmtpara *p) {
+    for (size_t i = 0; i < p->count; i++) xfree(p->items[i]);
+    p->count = 0;
+}
+
+static void fp_free(fmtpara *p) {
+    fp_clear(p);
+    xfree(p->items);
+    xfree(p->spaces);
+    xfree(p->finals);
+    memset(p, 0, sizeof(*p));
+}
+
+static int fmt_word_period(const char *s, int len) {
+    int last = len > 0 ? len - 1 : 0;
+    while (last > 0 && strchr(")]'\"", s[last]) != NULL) last--;
+    return len > 0 && strchr(".?!", s[last]) != NULL;
+}
+
+/* 按行收集单词，保留词间空格数，并按 GNU 规则判定句尾（word->final）：
+   句尾 = 以 .?! 结尾且位于原行末或后面至少两个空格；原行末的空格数归一为 1 或 2。 */
+static void fmt_collect_line(const char *line, size_t ll, size_t indent, fmtpara *para) {
+    size_t k = indent;
+    while (k < ll) {
+        while (k < ll && (line[k] == ' ' || line[k] == '\t' || line[k] == '\r')) k++;
+        if (k >= ll) break;
+        size_t j = k;
+        while (j < ll && line[j] != ' ' && line[j] != '\t' && line[j] != '\r') j++;
+        char *word = xstrndup(line + k, j - k);
+        int period = fmt_word_period(word, (int)(j - k));
+        size_t s = j;
+        while (s < ll && (line[s] == ' ' || line[s] == '\t' || line[s] == '\r')) s++;
+        int at_line_end = (s >= ll);
+        int raw = (int)(s - j);
+        int final = period && (at_line_end || raw > 1);
+        int space = at_line_end ? (final ? 2 : 1) : (raw > 0 ? raw : 1);
+        fp_push(para, word, space, (unsigned char)final);
+        k = s;
+    }
+}
+
+static long long fmt_sq(long long n) { return n * n; }
+static long long fmt_short_cost(long long n) { return fmt_sq(n * 10); }
+static long long fmt_line_cost(const fmtword *w, const size_t *nxt, const size_t *line_len,
+                               size_t next, size_t n, int len, int goal) {
+    if (next == n) return 0; /* 最后一行不计长度代价 */
+    long long cost = fmt_short_cost((long long)goal - len);
+    if (nxt[next] != n) cost += fmt_short_cost((long long)len - line_len[next]) / 2;
+    (void)w;
+    return cost;
+}
+
+static long long fmt_base_cost(const fmtword *w, size_t i) {
+    const long long line_cost = 4900; /* EQUIV(70) */
+    const long long sentence_bonus = 2500; /* EQUIV(50) */
+    const long long nobreak_cost = 360000; /* EQUIV(600) */
+    const long long punct_bonus = 1600; /* EQUIV(40) */
+    long long cost = line_cost;
+    if (i > 0) {
+        const fmtword *prev = &w[i - 1];
+        if (prev->period) {
+            if (prev->final) cost -= sentence_bonus;
+            else cost += nobreak_cost;
+        } else if (prev->punct) {
+            cost -= punct_bonus;
+        } else if (i > 1 && w[i - 2].final) {
+            cost += 40000 / (prev->len + 2); /* WIDOW_COST */
+        }
+    }
+    if (w[i].paren) cost -= punct_bonus; /* PAREN_BONUS */
+    else if (w[i].final) cost += 22500 / (w[i].len + 2); /* ORPHAN_COST */
+    return cost;
+}
+
+static void fmt_emit_line(fmtpara *para, size_t from, size_t to, const char *prefix) {
+    out(prefix ? prefix : "");
     for (size_t k = from; k < to; k++) {
-        if (k > from) out(" ");
-        out(words->items[k]);
+        if (k > from) {
+            int sp = para->spaces[k - 1];
+            if (sp < 1) sp = 1;
+            while (sp-- > 0) out(" ");
+        }
+        out(para->items[k]);
     }
     out("\n");
 }
 
-/* 把一段的单词按 width/goal 断行输出；split_only 时只在不超宽的前提下保留原行 */
-static void fmt_paragraph(strvec *words, int width, int goal, int split_only) {
-    size_t n = words->count;
+static void fmt_paragraph(fmtpara *para, int width, int goal, const char *prefix) {
+    size_t n = para->count;
     if (!n) return;
-    if (split_only) {
-        size_t i = 0;
-        while (i < n) {
-            size_t j = i, len = 0;
-            while (j < n) {
-                size_t add = strlen(words->items[j]) + (j > i ? 1 : 0);
-                if (j > i && len + add > (size_t)width) break;
-                len += add;
-                j++;
+    const char *pfx = prefix ? prefix : "";
+    size_t plen = strlen(pfx);
+    fmtword *w = (fmtword *)xcalloc(n, sizeof(fmtword));
+    for (size_t i = 0; i < n; i++) {
+        const char *s = para->items[i];
+        int len = (int)strlen(s);
+        w[i].text = s;
+        w[i].len = len;
+        w[i].space = para->spaces[i];
+        w[i].paren = (len > 0 && strchr("(['`\"", s[0]) != NULL);
+        int last = len > 0 ? len - 1 : 0;
+        w[i].punct = len > 0 && ispunct((unsigned char)s[last]);
+        while (last > 0 && strchr(")]'\"", s[last]) != NULL) last--;
+        w[i].period = len > 0 && strchr(".?!", s[last]) != NULL;
+        w[i].final = para->finals[i] ? 1 : 0;
+    }
+    /* GNU 在读完段落后强制把最后一个词标成句尾 */
+    w[n - 1].period = 1;
+    w[n - 1].final = 1;
+
+    long long *best = (long long *)xmalloc(sizeof(long long) * (n + 1));
+    size_t *nxt = (size_t *)xmalloc(sizeof(size_t) * (n + 1));
+    size_t *line_len = (size_t *)xmalloc(sizeof(size_t) * (n + 1));
+    best[n] = 0;
+    nxt[n] = n;
+    line_len[n] = 0;
+    for (size_t i = n; i-- > 0;) {
+        long long bestcost = LLONG_MAX;
+        int len = (int)plen + w[i].len;
+        size_t br = i;
+        for (;;) {
+            br++;
+            long long wcost = fmt_line_cost(w, nxt, line_len, br, n, len, goal) + best[br];
+            if (wcost < bestcost) {
+                bestcost = wcost;
+                nxt[i] = br;
+                line_len[i] = (size_t)len;
             }
-            if (j == i) j = i + 1;
-            fmt_emit_line(words, i, j);
-            i = j;
+            if (br == n) break;
+            len += w[br - 1].space + w[br].len; /* 达到/超过宽度则不再考虑更长的行 */
+            if (len >= width) break;
+        }
+        best[i] = bestcost + fmt_base_cost(w, i);
+    }
+    for (size_t i = 0; i < n; i = nxt[i]) fmt_emit_line(para, i, nxt[i], pfx);
+    xfree(w);
+    xfree(best);
+    xfree(nxt);
+    xfree(line_len);
+}
+
+static void fmt_split_line(const char *line, size_t ll, int width, int goal, int split_only) {
+    size_t indent = 0;
+    while (indent < ll && (line[indent] == ' ' || line[indent] == '\t')) indent++;
+    int blank = 1;
+    for (size_t k = indent; k < ll; k++)
+        if (line[k] != ' ' && line[k] != '\t' && line[k] != '\r') { blank = 0; break; }
+    (void)split_only;
+    if (blank) return;
+    /* prefix 用堆上的小串，避免指向输入数据的临时区 */
+    char *prefix = xstrndup(line, indent);
+    fmtpara para;
+    fp_init(&para);
+    fmt_collect_line(line, ll, indent, &para);
+    if (para.count) fmt_paragraph(&para, width, goal, prefix);
+    fp_free(&para);
+    xfree(prefix);
+}
+
+/* 按原行处理：-s 只折长行不合并；普通模式把连续非空行并成段落并沿用首行缩进 */
+static void fmt_text(const char *data, size_t len, int width, int goal, int split_only) {
+    if (split_only) {
+        const char *p = data, *end = data + len;
+        while (p < end) {
+            const char *nl = memchr(p, '\n', (size_t)(end - p));
+            size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+            size_t indent = 0;
+            while (indent < ll && (p[indent] == ' ' || p[indent] == '\t' || p[indent] == '\r')) indent++;
+            if (indent == ll) out("\n");
+            else fmt_split_line(p, ll, width, goal, 1);
+            if (!nl) {
+                out("\n");
+                break;
+            }
+            p = nl + 1;
+            if (p == end) break;
         }
         return;
     }
-    /* best[i] = 从第 i 个词开始排版的最小代价，nxt[i] = 下一行起点 */
-    long long *best = (long long *)xmalloc(sizeof(long long) * (n + 1));
-    size_t *nxt = (size_t *)xmalloc(sizeof(size_t) * (n + 1));
-    best[n] = 0;
-    nxt[n] = n;
-    for (size_t i = n; i-- > 0;) {
-        best[i] = -1;
-        nxt[i] = n;
-        size_t len = 0;
-        for (size_t j = i; j < n; j++) {
-            len += strlen(words->items[j]) + (j > i ? 1 : 0);
-            if (len > (size_t)width) break;
-            /* 末行不计代价（GNU 也不惩罚段落的最后一行） */
-            long long c = (j + 1 == n) ? 0 : fmt_cost((int)len, goal);
-            long long total = c + best[j + 1];
-            if (best[i] < 0 || total < best[i]) {
-                best[i] = total;
-                nxt[i] = j + 1;
+    fmtpara para;
+    fp_init(&para);
+    char *prefix = NULL;
+    size_t para_indent = 0;
+    const char *p = data, *end = data + len;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        size_t indent = 0;
+        while (indent < ll && (p[indent] == ' ' || p[indent] == '\t' || p[indent] == '\r')) indent++;
+        if (indent == ll) {
+            if (para.count) {
+                fmt_paragraph(&para, width, goal, prefix ? prefix : "");
+                fp_clear(&para);
             }
-        }
-        if (best[i] < 0) { /* 单个词就超宽：独占一行 */
-            best[i] = fmt_cost((int)strlen(words->items[i]), goal) + best[i + 1];
-            nxt[i] = i + 1;
-        }
-    }
-    for (size_t i = 0; i < n; i = nxt[i]) fmt_emit_line(words, i, nxt[i]);
-    xfree(best);
-    xfree(nxt);
-}
-
-/* blank lines separate paragraphs; a single newline inside a paragraph is a space */
-static void fmt_text(const char *data, size_t len, int width, int goal, int split_only) {
-    strvec words;
-    sv_init(&words);
-    for (size_t i = 0; i <= len; i++) {
-        char ch = i < len ? data[i] : '\n';
-        if (ch == ' ' || ch == '\t' || ch == '\r') continue;
-        if (ch == '\n') {
-            int at_end = (i == len); /* 哨兵：只结束段落，不算空行 */
-            int blank = !at_end && ((i == 0) || data[i - 1] == '\n');
-            if (words.count && (blank || i == len)) {
-                fmt_paragraph(&words, width, goal, split_only);
-                sv_clear(&words);
+            if (prefix) { xfree(prefix); prefix = NULL; }
+            para_indent = 0;
+            out("\n");
+        } else {
+            /* GNU 普通模式下缩进不同的行属于新段落，不能并进当前段落 */
+            if (para.count && indent != para_indent) {
+                fmt_paragraph(&para, width, goal, prefix ? prefix : "");
+                fp_clear(&para);
+                xfree(prefix);
+                prefix = NULL;
             }
-            if (blank) out("\n");
-            continue;
+            if (!prefix) {
+                prefix = xstrndup(p, indent);
+                para_indent = indent;
+            }
+            fmt_collect_line(p, ll, indent, &para);
         }
-        size_t j = i;
-        while (j < len && data[j] != ' ' && data[j] != '\t' && data[j] != '\n' && data[j] != '\r')
-            j++;
-        char *w = (char *)xmalloc(j - i + 1);
-        memcpy(w, data + i, j - i);
-        w[j - i] = 0;
-        sv_push_own(&words, w);
-        i = j - 1;
+        if (!nl) break;
+        p = nl + 1;
     }
-    if (words.count) fmt_paragraph(&words, width, goal, split_only);
-    sv_free(&words);
+    if (para.count) fmt_paragraph(&para, width, goal, prefix ? prefix : "");
+    if (prefix) xfree(prefix);
+    fp_free(&para);
 }
 
 /* fmt — 重新断行。
  * 用法：fmt [-w 宽度] [文件...]
- * 要点：按代价最优断行，不保证与 GNU 逐行相同。
+ * 要点：按 GNU 同款代价最优算法断行（行宽偏差、相邻行差、标点与孤寡行）。
  */
 int applet_fmt(int argc, char **argv) {
-    int width = 75, goal = 0, split_only = 0, i = 1;
+    int width = 75, goal = 0, split_only = 0, width_set = 0, i = 1;
     for (; i < argc; i++) {
         if (strncmp(argv[i], "-g", 2) == 0) {
             const char *v = argv[i][2] ? argv[i] + 2 : (i + 1 < argc ? argv[++i] : NULL);
@@ -733,10 +999,18 @@ int applet_fmt(int argc, char **argv) {
                 errf("fmt: invalid width: '%s'\n", v);
                 return 2;
             }
+            width_set = 1;
             continue;
         }
         if (argv[i][0] != '-' || !argv[i][1]) break;
         errf("fmt: invalid option -- '%c'\n", argv[i][1]);
+        return 2;
+    }
+    /* GNU：只给 -g 时宽度取 goal+10；默认 goal 是宽度的 93.5%（187/200） */
+    if (goal > 0 && !width_set) width = goal + 10;
+    if (goal <= 0) goal = width * 187 / 200;
+    if (goal > width) {
+        errf("fmt: invalid goal: '%d'\n", goal);
         return 2;
     }
     if (i >= argc) {
@@ -746,8 +1020,7 @@ int applet_fmt(int argc, char **argv) {
             sb_free(&in);
             return 1;
         }
-        fmt_text(in.data ? in.data : "", in.len, width, goal > 0 ? goal : width * 93 / 100,
-                 split_only);
+        fmt_text(in.data ? in.data : "", in.len, width, goal, split_only);
         sb_free(&in);
         return 0;
     }
@@ -759,7 +1032,7 @@ int applet_fmt(int argc, char **argv) {
             rc = 1;
             continue;
         }
-        fmt_text(data, len, width, goal > 0 ? goal : width * 93 / 100, split_only);
+        fmt_text(data, len, width, goal, split_only);
         xfree(data);
     }
     return rc;
@@ -889,12 +1162,21 @@ int applet_column(int argc, char **argv) {
         return 0;
     }
 
-    size_t nrows = lines.count, ncols = 0;
+    /* GNU column -t ignores blank input lines entirely and pads every non-blank
+       row out to the table's full column count; the final column is never
+       right-padded, so a missing trailing field only leaves the preceding
+       separator visible. */
+    size_t nrows = 0, ncols = 0;
+    for (size_t r = 0; r < lines.count; r++)
+        if (lines.items[r][0]) nrows++;
     strvec *rows = (strvec *)xcalloc(nrows ? nrows : 1, sizeof(strvec));
-    for (size_t r = 0; r < nrows; r++) {
-        sv_init(&rows[r]);
-        column_split(lines.items[r], sep, &rows[r]);
-        if (rows[r].count > ncols) ncols = rows[r].count;
+    size_t ri = 0;
+    for (size_t r = 0; r < lines.count; r++) {
+        if (!lines.items[r][0]) continue;
+        sv_init(&rows[ri]);
+        column_split(lines.items[r], sep, &rows[ri]);
+        if (rows[ri].count > ncols) ncols = rows[ri].count;
+        ri++;
     }
     size_t *w = (size_t *)xcalloc(ncols ? ncols : 1, sizeof(size_t));
     for (size_t r = 0; r < nrows; r++)
@@ -905,10 +1187,11 @@ int applet_column(int argc, char **argv) {
         }
 
     for (size_t r = 0; r < nrows; r++) {
-        for (size_t c = 0; c < rows[r].count; c++) {
-            out(rows[r].items[c]);
-            if (c + 1 < rows[r].count) {
-                size_t dw = disp_width(rows[r].items[c]);
+        for (size_t c = 0; c < ncols; c++) {
+            const char *cell = (c < rows[r].count) ? rows[r].items[c] : "";
+            size_t dw = disp_width(cell);
+            out(cell);
+            if (c + 1 < ncols) {
                 for (size_t k = dw; k < w[c]; k++) out(" ");
                 out(outsep);
             }

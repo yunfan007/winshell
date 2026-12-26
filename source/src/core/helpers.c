@@ -62,3 +62,51 @@ int split_lines(char *data, size_t len, strvec *out) {
     }
     return (int)out->count;
 }
+
+void text_reader_init(text_reader *r, HANDLE h) {
+    memset(r, 0, sizeof(*r));
+    r->h = h;
+}
+
+int text_reader_line(text_reader *r, strbuf *line, int *had_nl) {
+    sb_reset(line);
+    if (had_nl) *had_nl = 0;
+    for (;;) {
+        size_t avail = r->len - r->pos;
+        if (avail) {
+            const char *start = r->buf + r->pos;
+            const char *nl = (const char *)memchr(start, '\n', avail);
+            if (nl) {
+                size_t n = (size_t)(nl - start);
+                sb_add(line, start, n);
+                r->pos += n + 1;
+                if (line->len && line->data[line->len - 1] == '\r') {
+                    line->len--;
+                    line->data[line->len] = 0;
+                }
+                if (had_nl) *had_nl = 1;
+                return 1;
+            }
+            sb_add(line, start, avail);
+            r->pos = r->len = 0;
+        }
+        if (r->eof) {
+            if (line->len == 0) return 0;
+            if (line->data[line->len - 1] == '\r') {
+                line->len--;
+                line->data[line->len] = 0;
+            }
+            return 1;
+        }
+        size_t got = 0;
+        int rc = fs_read_chunk(r->h, r->buf, sizeof(r->buf), &got);
+        if (rc < 0) return -1;
+        if (rc == 0) {
+            r->eof = 1;
+            continue;
+        }
+        if (memchr(r->buf, '\0', got)) r->has_nul = 1;
+        r->len = got;
+        r->pos = 0;
+    }
+}

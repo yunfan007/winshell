@@ -19,6 +19,7 @@
 typedef struct {
     char kind; /* a c d o u x */
     int size;  /* 1 2 4 8 */
+    int ascii; /* 末尾附加可打印字符列（-t ...z） */
 } odspec;
 
 /* GNU od 的字段宽度由类型宽度推出：最大幅度数字位 + 1 个前导空格 */
@@ -36,6 +37,7 @@ static int od_parse_spec(const char *s, odspec *out) {
     if (!*s || !strchr(kinds, *s)) return -1;
     if (*s == 'f') return -1;
     out->kind = *s++;
+    out->ascii = 0;
     out->size = (out->kind == 'a' || out->kind == 'c') ? 1 : 4;
     if (*s >= '1' && *s <= '8') {
         int n = *s++ - '0';
@@ -54,7 +56,10 @@ static int od_parse_spec(const char *s, odspec *out) {
         out->size = 8;
         s++;
     }
-    if (*s == 'z') s++; /* 可打印字符列：本实现不支持，忽略 */
+    if (*s == 'z') {
+        out->ascii = 1;
+        s++;
+    }
     return *s ? -1 : 0;
 }
 
@@ -170,9 +175,32 @@ static void od_emit_block(const odspec *specs, int nspec, const unsigned char *b
             }
         }
         int size = specs[s].size;
+        int words = (int)((n + (size_t)size - 1) / (size_t)size);
         for (size_t k = 0; k < n; k += (size_t)size) {
             size_t avail = (n - k < (size_t)size) ? n - k : (size_t)size;
             od_field(&specs[s], blk + k, avail, wmax);
+        }
+        if (specs[s].ascii) {
+            /* GNU od 的字符列从固定列开始（地址列 + 16*3 列宽 + 2 个空格） */
+            int base = base_none ? 0 : addrw;
+            int target = base + 50;
+            int printed = base + words * wmax;
+            for (; printed < target; printed++) out(" ");
+            out(">");
+            for (size_t k = 0; k < n; k++) {
+                unsigned char c = blk[k];
+                if (c == 0) out("\\0");
+                else if (c == 7) out("\\a");
+                else if (c == 8) out("\\b");
+                else if (c == 9) out("\\t");
+                else if (c == 10) out("\\n");
+                else if (c == 11) out("\\v");
+                else if (c == 12) out("\\f");
+                else if (c == 13) out("\\r");
+                else if (c >= 32 && c < 127) outf("%c", c);
+                else outf("\\%03o", c);
+            }
+            out("<");
         }
         out("\n");
     }
@@ -250,6 +278,7 @@ int applet_od(int argc, char **argv) {
                            : (*p == 'h' || *p == 'o' || *p == 'd' || *p == 's') ? 2
                            : (*p == 'i') ? 4
                            : 8; /* -l 是 8 字节整型 */
+                one.ascii = 0;
                 if (nspec >= 8) { errf("od: too many output formats\n"); return 1; }
                 specs[nspec++] = one;
                 break;
@@ -332,6 +361,7 @@ static int xxd_hexval(int c) {
  */
 int applet_xxd(int argc, char **argv) {
     int reverse = 0, plain = 0, cols = 16, upper = 0, group = 2;
+    int c_include = 0;
     long long limit = -1, seek = 0;
     int seek_rel = 0;
     int i = 1;
@@ -352,6 +382,10 @@ int applet_xxd(int argc, char **argv) {
         }
         if (strcmp(a, "-u") == 0) {
             upper = 1;
+            continue;
+        }
+        if (strcmp(a, "-i") == 0) {
+            c_include = 1;
             continue;
         }
         if (a[1] == 'c' || a[1] == 'l' || a[1] == 's' || a[1] == 'g' || a[1] == 'o') {
@@ -407,6 +441,35 @@ int applet_xxd(int argc, char **argv) {
     }
     size_t len = sb.len - begin;
     if (limit >= 0 && (size_t)limit < len) len = (size_t)limit;
+    if (c_include) {
+        /* vim xxd -i：C 语言数组形式，标准输出只有缩进的字节，文件输入带变量头 */
+        int from_file = strcmp(path, "-") != 0;
+        char varname[256];
+        varname[0] = 0;
+        if (from_file) {
+            const char *base = path;
+            for (const char *q = path; *q; q++)
+                if (*q == '/' || *q == '\\') base = q + 1;
+            size_t vi = 0;
+            for (; base[vi] && vi + 1 < sizeof varname; vi++) {
+                unsigned char c = (unsigned char)base[vi];
+                varname[vi] = (isalnum(c) || c == '_') ? (char)c : '_';
+            }
+            varname[vi] = 0;
+            outf("unsigned char %s[] = {\n", varname);
+        }
+        const unsigned char *bytes = (const unsigned char *)sb.data + begin;
+        for (size_t k = 0; k < len; k++) {
+            if (k % 12 == 0) out("  ");
+            outf("0x%02x", bytes[k]);
+            if (k + 1 < len) out(",");
+            if (k % 12 == 11 || k + 1 == len) out("\n");
+            else out(" ");
+        }
+        if (from_file) outf("};\nunsigned int %s_len = %llu;\n", varname, (unsigned long long)len);
+        sb_free(&sb);
+        return 0;
+    }
     if (reverse) {
         strbuf raw;
         sb_init(&raw);
@@ -478,10 +541,10 @@ static const char b64chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
  * 要点：默认按 76 列折行；-d 解码时忽略空白。
  */
 int applet_base64(int argc, char **argv) {
-    int decode = 0, wrap = 76;
+    int decode = 0, wrap = 76, ignore_garbage = 0;
     int i = 1;
     for (; i < argc; i++) {
-        if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--decode") == 0) {
+        if (strcmp(argv[i], "--decode") == 0) {
             decode = 1;
             continue;
         }
@@ -489,11 +552,20 @@ int applet_base64(int argc, char **argv) {
             wrap = atoi(argv[++i]);
             continue;
         }
-        if (strncmp(argv[i], "-w", 2) == 0 && argv[i][2]) {
-            wrap = atoi(argv[i] + 2);
+        if (argv[i][0] == '-' && argv[i][1]) {
+            if (strncmp(argv[i], "-w", 2) == 0 && argv[i][2]) {
+                wrap = atoi(argv[i] + 2);
+                continue;
+            }
+            int okopt = 1;
+            for (const char *p = argv[i] + 1; *p; p++) {
+                if (*p == 'd') decode = 1;
+                else if (*p == 'i') ignore_garbage = 1;
+                else okopt = 0;
+            }
+            if (!okopt) continue;
             continue;
         }
-        if (argv[i][0] == '-' && argv[i][1]) continue;
         break;
     }
     strbuf in;
@@ -513,17 +585,32 @@ int applet_base64(int argc, char **argv) {
     if (decode) {
         strbuf outb;
         sb_init(&outb);
-        int quad[4], qn = 0, bad = 0;
-        for (size_t k = 0; k < in.len; k++) {
+        int quad[4], qn = 0, bad = 0, stopped = 0;
+        for (size_t k = 0; k < in.len && !stopped; k++) {
             int c = (unsigned char)in.data[k];
-            if (isspace(c)) continue;
+            /* GNU base64 -d 只忽略换行；空格/制表符等属于非法输入 */
+            if (c == '\n') continue;
             if (c == '=') {
-                if (qn < 2) bad = 1; /* 填充只能出现在第三、四位 */
+                if (qn < 2 && !ignore_garbage) bad = 1; /* 填充只能出现在第三、四位 */
+                if (ignore_garbage && qn < 2) continue;
                 quad[qn++] = -2;
             } else {
                 const char *pos = c ? strchr(b64chars, c) : NULL;
                 if (!pos) {
-                    bad = 1;
+                    if (!ignore_garbage) {
+                        /* 报错前先吐出已凑够位数的部分字节，与 GNU 一致 */
+                        if (qn > 1) {
+                            unsigned long v = 0;
+                            for (int q = 0; q < 4; q++)
+                                v = (v << 6) | (unsigned long)((q < qn && quad[q] >= 0) ? quad[q] : 0);
+                            sb_addc(&outb, (char)((v >> 16) & 0xFF));
+                            if (qn > 2) sb_addc(&outb, (char)((v >> 8) & 0xFF));
+                        }
+                        qn = 0;
+                        bad = 1;
+                        stopped = 1;
+                        break;
+                    }
                     continue;
                 }
                 quad[qn++] = (int)(pos - b64chars);
@@ -537,7 +624,7 @@ int applet_base64(int argc, char **argv) {
                 qn = 0;
             }
         }
-        if (qn != 0) {
+        if (!stopped && qn != 0) {
             /* 末尾残组：GNU 先吐出能还原的字节，再报 invalid input */
             if (qn > 1) {
                 unsigned long v = 0;
@@ -650,14 +737,45 @@ int applet_cksum(int argc, char **argv) {
  * 要点：相同返回 0，不同返回 1，出错返回 2。
  */
 
+static void cmp_show_char(char *buf, size_t cap, unsigned char c) {
+    if (c >= 32 && c < 127) snprintf(buf, cap, "%c", c);
+    else if (c < 32) snprintf(buf, cap, "^%c", c + 64);
+    else if (c == 127) snprintf(buf, cap, "^?");
+    else if (c >= 160) snprintf(buf, cap, "M-%c", c - 128);
+    else snprintf(buf, cap, "M-^%c", c - 128 + 64);
+}
+
 int applet_cmp(int argc, char **argv) {
-    int silent = 0, verbose = 0;
+    int silent = 0, verbose = 0, brief = 0;
+    long skip1 = 0, skip2 = 0, limit = -1;
     int i = 1;
     for (; i < argc; i++) {
         if (argv[i][0] != '-' || !argv[i][1]) break;
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
+        if (strncmp(argv[i], "-i", 2) == 0 || strncmp(argv[i], "-n", 2) == 0) {
+            char which = argv[i][1];
+            const char *v = argv[i][2] ? argv[i] + 2 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!v) {
+                errf("cmp: option requires an argument -- '%c'\n", which);
+                return 2;
+            }
+            if (which == 'n') {
+                limit = strtol(v, NULL, 10);
+                if (limit < 0) limit = 0;
+            } else {
+                const char *colon = strchr(v, ':');
+                skip1 = strtol(v, NULL, 10);
+                if (colon) skip2 = strtol(colon + 1, NULL, 10);
+                else skip2 = skip1;
+                if (skip1 < 0) skip1 = 0;
+                if (skip2 < 0) skip2 = 0;
+            }
+            continue;
+        }
         for (const char *p = argv[i] + 1; *p; p++) {
             if (*p == 's') silent = 1;
             else if (*p == 'l') verbose = 1;
+            else if (*p == 'b') brief = 1;
             else {
                 errf("cmp: invalid option -- '%c'\n", *p);
                 return 2;
@@ -685,46 +803,64 @@ int applet_cmp(int argc, char **argv) {
     fs_read_all(h2, &b);
     if (h1 != ws_io->in) fs_close(h1);
     if (h2 != ws_io->in) fs_close(h2);
-    size_t n = a.len < b.len ? a.len : b.len;
+    if ((size_t)skip1 > a.len) skip1 = (long)a.len;
+    if ((size_t)skip2 > b.len) skip2 = (long)b.len;
+    const char *pa = a.data ? a.data + skip1 : "";
+    const char *pb = b.data ? b.data + skip2 : "";
+    size_t la = a.len - (size_t)skip1, lb = b.len - (size_t)skip2;
+    size_t n = la < lb ? la : lb;
+    if (limit >= 0 && (size_t)limit < n) n = (size_t)limit;
     int diff = 0;
     for (size_t k = 0; k < n; k++) {
-        if (a.data[k] != b.data[k]) {
+        if (pa[k] != pb[k]) {
             diff = 1;
             if (!silent) {
                 if (verbose) {
-                    outf("%zu %3o %3o\n", k + 1, (unsigned char)a.data[k], (unsigned char)b.data[k]);
+                    outf("%zu %3o %3o\n", k + 1, (unsigned char)pa[k], (unsigned char)pb[k]);
+                } else if (brief) {
+                    size_t line = 1;
+                    for (size_t q = 0; q < k; q++)
+                        if (pa[q] == '\n') line++;
+                    char sa[16], sbuf[16];
+                    cmp_show_char(sa, sizeof(sa), (unsigned char)pa[k]);
+                    cmp_show_char(sbuf, sizeof(sbuf), (unsigned char)pb[k]);
+                    outf("%s %s differ: byte %zu, line %zu is %3o %s %3o %s\n", argv[i],
+                         argv[i + 1], k + 1, line, (unsigned char)pa[k], sa,
+                         (unsigned char)pb[k], sbuf);
+                    break;
                 } else {
                     outf("%s %s differ: char %zu, line ", argv[i], argv[i + 1], k + 1);
                     size_t line = 1;
-                    for (size_t q = 0; q < k && q < a.len; q++)
-                        if (a.data[q] == '\n') line++;
+                    for (size_t q = 0; q < k; q++)
+                        if (pa[q] == '\n') line++;
                     outf("%zu\n", line);
                     break;
                 }
             }
         }
     }
-    if (!diff && a.len != b.len) {
+    if (!diff && limit < 0 && la != lb) {
+        size_t na = la, nb = lb;
         diff = 1;
         if (!silent) {
-            if (verbose && a.len > n) {
-                for (size_t k = n; k < a.len; k++)
-                    outf("%zu %3o\n", k + 1, (unsigned char)a.data[k]);
+            if (verbose && na > n) {
+                for (size_t k = n; k < na; k++)
+                    outf("%zu %3o\n", k + 1, (unsigned char)pa[k]);
             } else if (verbose) {
-                for (size_t k = n; k < b.len; k++)
-                    outf("%zu      %3o\n", k + 1, (unsigned char)b.data[k]);
+                for (size_t k = n; k < nb; k++)
+                    outf("%zu      %3o\n", k + 1, (unsigned char)pb[k]);
             }
             if (verbose) {
                 /* -l 时不带行号 */
                 errf("cmp: EOF on '%s' after byte %zu\n",
-                     a.len < b.len ? argv[i] : argv[i + 1], n);
+                     na < nb ? argv[i] : argv[i + 1], n);
             } else {
                 /* GNU：cmp: EOF on 'f1' after byte 3, in line 1 */
-                const strbuf *shortf = (a.len < b.len) ? &a : &b;
-                const char *sn = (a.len < b.len) ? argv[i] : argv[i + 1];
+                const char *shortp = (na < nb) ? pa : pb;
+                const char *sn = (na < nb) ? argv[i] : argv[i + 1];
                 size_t line = 1;
                 for (size_t q = 0; q < n; q++)
-                    if (shortf->data[q] == '\n') line++;
+                    if (shortp[q] == '\n') line++;
                 errf("cmp: EOF on '%s' after byte %zu, in line %zu\n", sn, n, line);
             }
         }
@@ -814,8 +950,53 @@ static void diff_range(const char *mark, int from, int count, const char *tail) 
     else outf("%s %d %s\n", mark, from, tail);
 }
 
+static int diff_text_eq(strvec *A, size_t ai, size_t n, int no_nl_a,
+                        strvec *B, size_t bi, size_t m, int no_nl_b, int icase,
+                        int ignore_ws) {
+    int has_nl_a = !(no_nl_a && ai + 1 == n);
+    int has_nl_b = !(no_nl_b && bi + 1 == m);
+    if (has_nl_a != has_nl_b) return 0;
+    if (ignore_ws) {
+        const char *x = A->items[ai], *y = B->items[bi];
+        for (;;) {
+            while (*x && isspace((unsigned char)*x)) x++;
+            while (*y && isspace((unsigned char)*y)) y++;
+            if (!*x || !*y) break;
+            int xc = (unsigned char)*x, yc = (unsigned char)*y;
+            if (icase) { xc = tolower(xc); yc = tolower(yc); }
+            if (xc != yc) return 0;
+            x++;
+            y++;
+        }
+        return *x == '\0' && *y == '\0';
+    }
+    return icase ? (ws_strcasecmp(A->items[ai], B->items[bi]) == 0)
+                 : (strcmp(A->items[ai], B->items[bi]) == 0);
+}
+
+static int diff_line_blank(const char *s) {
+    /* GNU diff -B 只把完全空的行当作 blank；只含空格的行仍算有内容 */
+    return *s == '\0';
+}
+
+static int diff_block_blank(const strvec *A, const strvec *B, const diffop *ops,
+                            size_t start, size_t end) {
+    for (size_t q = start; q < end; q++) {
+        if (ops[q].type == '-' && !diff_line_blank(A->items[ops[q].ai])) return 0;
+        if (ops[q].type == '+' && !diff_line_blank(B->items[ops[q].bi])) return 0;
+    }
+    return 1;
+}
+
+/* 输出一行 diff 内容；如果这一行是原文件末尾且原文件没有换行，补 GNU 的标记 */
+static void diff_emit_marked(const char *prefix, const char *line, int no_nl) {
+    outf("%s%s\n", prefix, line);
+    if (no_nl) out("\\ No newline at end of file\n");
+}
+
 /* -c 的上下文格式：整个改动块用 ! 标，纯增/删用 + / - */
-static void diff_emit_context(strvec *A, strvec *B, diffop *ops, size_t nops) {
+static void diff_emit_context(strvec *A, strvec *B, diffop *ops, size_t nops,
+                              size_t n, size_t m, int no_nl_a, int no_nl_b) {
     size_t k = 0;
     while (k < nops) {
         if (ops[k].type == ' ') {
@@ -849,23 +1030,27 @@ static void diff_emit_context(strvec *A, strvec *B, diffop *ops, size_t nops) {
         diff_range("***", acount ? astart + 1 : astart, acount, "****");
         for (size_t q = nd ? hs : he + 1; q <= he; q++) {
             if (ops[q].type == '+') continue;
-            outf("%s%s\n", ops[q].type == '-' ? (both ? "! " : "- ") : "  ", A->items[ops[q].ai]);
+            const char *pfx = ops[q].type == '-' ? (both ? "! " : "- ") : "  ";
+            diff_emit_marked(pfx, A->items[ops[q].ai],
+                             no_nl_a && (size_t)ops[q].ai + 1 == n);
         }
         diff_range("---", bcount ? bstart + 1 : bstart, bcount, "----");
         for (size_t q = ni ? hs : he + 1; q <= he; q++) {
             if (ops[q].type == '-') continue;
-            outf("%s%s\n", ops[q].type == '+' ? (both ? "! " : "+ ") : "  ", B->items[ops[q].bi]);
+            const char *pfx = ops[q].type == '+' ? (both ? "! " : "+ ") : "  ";
+            diff_emit_marked(pfx, B->items[ops[q].bi],
+                             no_nl_b && (size_t)ops[q].bi + 1 == m);
         }
         k = he + 1;
     }
 }
 
 static int diff_emit(const char *na, const char *nb, strvec *A, strvec *B, diffop *ops, size_t nops,
-                     int mode) {
+                     int mode, size_t n, size_t m, int no_nl_a, int no_nl_b, int ignore_blank) {
     if (mode == 2) {
         diff_file_hdr_ctime("***", na);
         diff_file_hdr_ctime("---", nb);
-        diff_emit_context(A, B, ops, nops);
+        diff_emit_context(A, B, ops, nops, n, m, no_nl_a, no_nl_b);
         return 0;
     }
     if (mode != 1) {
@@ -879,6 +1064,7 @@ static int diff_emit(const char *na, const char *nb, strvec *A, strvec *B, diffo
             while (k < nops && ops[k].type != ' ')
                 k++;
             size_t end = k;
+            if (ignore_blank && diff_block_blank(A, B, ops, start, end)) continue;
             int a1 = ops[start].ai, b1 = ops[start].bi;
             int alast = a1, blast = b1, nd = 0, ni = 0;
             for (size_t q = start; q < end; q++) {
@@ -894,17 +1080,21 @@ static int diff_emit(const char *na, const char *nb, strvec *A, strvec *B, diffo
                 if (nd == 1 && ni == 1) outf("%dc%d\n", a1 + 1, b1 + 1);
                 else outf("%d,%dc%d,%d\n", a1 + 1, alast + 1, b1 + 1, blast + 1);
             } else if (nd) {
-                if (nd == 1) outf("%dd%d\n", a1 + 1, b1 + 1);
-                else outf("%d,%dd%d\n", a1 + 1, alast + 1, b1 + 1);
+                if (nd == 1) outf("%dd%d\n", a1 + 1, b1);
+                else outf("%d,%dd%d\n", a1 + 1, alast + 1, b1);
             } else {
-                if (ni == 1) outf("%da%d\n", a1 + 1, b1 + 1);
-                else outf("%da%d,%d\n", a1 + 1, b1 + 1, blast + 1);
+                if (ni == 1) outf("%da%d\n", a1, b1 + 1);
+                else outf("%da%d,%d\n", a1, b1 + 1, blast + 1);
             }
             for (size_t q = start; q < end; q++)
-                if (ops[q].type == '-') outf("< %s\n", A->items[ops[q].ai]);
+                if (ops[q].type == '-')
+                    diff_emit_marked("< ", A->items[ops[q].ai],
+                                     no_nl_a && (size_t)ops[q].ai + 1 == n);
             if (nd && ni) out("---\n");
             for (size_t q = start; q < end; q++)
-                if (ops[q].type == '+') outf("> %s\n", B->items[ops[q].bi]);
+                if (ops[q].type == '+')
+                    diff_emit_marked("> ", B->items[ops[q].bi],
+                                     no_nl_b && (size_t)ops[q].bi + 1 == m);
         }
         return 0;
     }
@@ -948,7 +1138,10 @@ static int diff_emit(const char *na, const char *nb, strvec *A, strvec *B, diffo
         for (size_t q = hs; q <= he; q++) {
             char c = ops[q].type;
             const char *line = (c == '+') ? B->items[ops[q].bi] : A->items[ops[q].ai];
-            outf("%c%s\n", c, line);
+            int no_nl = (c == '+') ? (no_nl_b && (size_t)ops[q].bi + 1 == m)
+                                   : (no_nl_a && (size_t)ops[q].ai + 1 == n);
+            char pfx[3] = {c, 0, 0};
+            diff_emit_marked(pfx, line, no_nl);
         }
         k = he + 1;
     }
@@ -959,13 +1152,141 @@ static int diff_emit(const char *na, const char *nb, strvec *A, strvec *B, diffo
  * 用法：diff [-u] 文件1 文件2
  * 要点：实现常用子集，不保证 hunk 边界与 GNU 逐字节相同。
  */
+int applet_diff(int argc, char **argv);
+
+static int diff_files_same_bytes(const char *a, const char *b) {
+    HANDLE h1, h2;
+    if (fs_open_read(a, &h1) < 0) return 0;
+    if (fs_open_read(b, &h2) < 0) {
+        if (h1 != ws_io->in) fs_close(h1);
+        return 0;
+    }
+    strbuf sa, sb;
+    sb_init(&sa);
+    sb_init(&sb);
+    fs_read_all(h1, &sa);
+    fs_read_all(h2, &sb);
+    if (h1 != ws_io->in) fs_close(h1);
+    if (h2 != ws_io->in) fs_close(h2);
+    int same = sa.len == sb.len && (sa.len == 0 || memcmp(sa.data, sb.data, sa.len) == 0);
+    sb_free(&sa);
+    sb_free(&sb);
+    return same;
+}
+
+static int diff_invoke(const char *optletters, const char *a, const char *b) {
+    char optbuf[40];
+    char *av[5];
+    int ac = 0;
+    av[ac++] = (char *)"diff";
+    if (optletters && *optletters) {
+        optbuf[0] = '-';
+        snprintf(optbuf + 1, sizeof(optbuf) - 1, "%s", optletters);
+        av[ac++] = optbuf;
+    }
+    av[ac++] = (char *)a;
+    av[ac++] = (char *)b;
+    av[ac] = NULL;
+    return applet_diff(ac, av);
+}
+
+static int diff_name_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int diff_recursive(const char *da, const char *db, const char *optletters, int new_file) {
+    int status = 0;
+    diriter it;
+    direntry e;
+    strvec names;
+    sv_init(&names);
+    if (dir_open(&it, da) == 0) {
+        while (dir_next(&it, &e) > 0) {
+            if (strcmp(e.name, ".") != 0 && strcmp(e.name, "..") != 0) sv_push(&names, e.name);
+            xfree(e.name);
+        }
+        dir_close(&it);
+    }
+    if (names.count > 1) qsort(names.items, names.count, sizeof(char *), diff_name_cmp);
+    for (size_t k = 0; k < names.count; k++) {
+        const char *name = names.items[k];
+        char *pa = path_join(da, name);
+        char *pb = path_join(db, name);
+        if (!ws_file_exists(pb)) {
+            if (new_file) {
+                if (ws_is_dir(pa)) {
+                    status = 1;
+                } else {
+                    outf("diff -r%s%s %s %s\n", new_file ? "N" : "", optletters, pa, pb);
+                    if (diff_invoke(optletters, pa, "/dev/null") != 0) status = 1;
+                }
+            } else {
+                outf("Only in %s: %s\n", da, name);
+                status = 1;
+            }
+        } else if (ws_is_dir(pa) && ws_is_dir(pb)) {
+            if (diff_recursive(pa, pb, optletters, new_file) != 0) status = 1;
+        } else if (ws_is_dir(pa) || ws_is_dir(pb)) {
+            outf("File %s is a directory while file %s is a regular file\n", pa, pb);
+            status = 1;
+        } else if (!diff_files_same_bytes(pa, pb)) {
+            outf("diff -r%s%s %s %s\n", new_file ? "N" : "", optletters, pa, pb);
+            diff_invoke(optletters, pa, pb);
+            status = 1;
+        }
+        xfree(pa);
+        xfree(pb);
+    }
+    sv_free(&names);
+    strvec onlyb;
+    sv_init(&onlyb);
+    if (dir_open(&it, db) == 0) {
+        while (dir_next(&it, &e) > 0) {
+            if (strcmp(e.name, ".") != 0 && strcmp(e.name, "..") != 0) sv_push(&onlyb, e.name);
+            xfree(e.name);
+        }
+        dir_close(&it);
+    }
+    if (onlyb.count > 1) qsort(onlyb.items, onlyb.count, sizeof(char *), diff_name_cmp);
+    for (size_t k = 0; k < onlyb.count; k++) {
+        const char *name = onlyb.items[k];
+        char *pa = path_join(da, name);
+        char *pb = path_join(db, name);
+        if (!ws_file_exists(pa)) {
+            if (new_file) {
+                if (ws_is_dir(pb)) {
+                    status = 1;
+                } else {
+                    outf("diff -r%s%s %s %s\n", new_file ? "N" : "", optletters, pa, pb);
+                    if (diff_invoke(optletters, "/dev/null", pb) != 0) status = 1;
+                }
+            } else {
+                outf("Only in %s: %s\n", db, name);
+                status = 1;
+            }
+        }
+        xfree(pa);
+        xfree(pb);
+    }
+    sv_free(&onlyb);
+    return status;
+}
+
 int applet_diff(int argc, char **argv) {
-    int unified = 0, context = 0, brief = 0, ignore_case = 0;
+    int unified = 0, context = 0, brief = 0, ignore_case = 0, report_same = 0;
+    int ignore_ws = 0, ignore_blank = 0, recursive = 0, new_file = 0;
+    char optletters[32] = {0};
+    size_t nopt = 0;
     int i = 1;
     for (; i < argc; i++) {
         if (argv[i][0] != '-' || !argv[i][1]) break;
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
         if (strcmp(argv[i], "-u") == 0 || strcmp(argv[i], "-U") == 0) {
             unified = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--report-identical-files") == 0) {
+            report_same = 1;
             continue;
         }
         for (const char *p = argv[i] + 1; *p; p++) {
@@ -974,9 +1295,19 @@ int applet_diff(int argc, char **argv) {
             case 'c': context = 1; break;
             case 'q': brief = 1; break;
             case 'i': ignore_case = 1; break;
+            case 's': report_same = 1; break;
+            case 'w': ignore_ws = 1; break;
+            case 'B': ignore_blank = 1; break;
+            case 'r': recursive = 1; break;
+            case 'N': new_file = 1; break;
             default:
                 errf("diff: invalid option -- '%c'\n", *p);
                 return 2;
+            }
+            if (*p != 'r' && *p != 'N' && nopt + 1 < sizeof(optletters)) {
+                int seen = 0;
+                for (size_t q = 0; q < nopt; q++) if (optletters[q] == *p) seen = 1;
+                if (!seen) optletters[nopt++] = *p;
             }
         }
     }
@@ -985,6 +1316,8 @@ int applet_diff(int argc, char **argv) {
         return 2;
     }
     const char *na = argv[i], *nb = argv[i + 1];
+    if (recursive && (ws_is_dir(na) || ws_is_dir(nb)))
+        return diff_recursive(na, nb, optletters, new_file);
     HANDLE h1, h2;
     if (fs_open_read(na, &h1) < 0) {
         errf("diff: %s: %s\n", na, ws_strerror());
@@ -1007,14 +1340,14 @@ int applet_diff(int argc, char **argv) {
     sv_init(&B);
     split_lines(sa.data ? sa.data : "", sa.len, &A);
     split_lines(sb.data ? sb.data : "", sb.len, &B);
+    int no_nl_a = sa.len > 0 && sa.data[sa.len - 1] != '\n';
+    int no_nl_b = sb.len > 0 && sb.data[sb.len - 1] != '\n';
     size_t n = A.count, m = B.count;
     if (brief) {
-        int same = n == m;
+        int same = n == m && no_nl_a == no_nl_b;
         if (same) {
             for (size_t k = 0; k < n; k++) {
-                int eq = ignore_case ? (ws_strcasecmp(A.items[k], B.items[k]) == 0)
-                                     : (strcmp(A.items[k], B.items[k]) == 0);
-                if (!eq) {
+                if (!diff_text_eq(&A, k, n, no_nl_a, &B, k, m, no_nl_b, ignore_case, ignore_ws)) {
                     same = 0;
                     break;
                 }
@@ -1031,9 +1364,9 @@ int applet_diff(int argc, char **argv) {
         /* the LCS table would need gigabytes: fall back to a byte compare */
         int same;
         if (ignore_case) {
-            same = n == m;
+            same = n == m && no_nl_a == no_nl_b;
             for (size_t k = 0; same && k < n; k++)
-                if (ws_strcasecmp(A.items[k], B.items[k]) != 0) same = 0;
+                if (!diff_text_eq(&A, k, n, no_nl_a, &B, k, m, no_nl_b, 1, ignore_ws)) same = 0;
         } else if (sa.len != sb.len) {
             same = 0;
         } else if (sa.len == 0) {
@@ -1054,8 +1387,7 @@ int applet_diff(int argc, char **argv) {
     int *lcs = (int *)xcalloc((n + 1) * cols, sizeof(int));
     for (size_t a = n; a > 0; a--) {
         for (size_t b = m; b > 0; b--) {
-            int eq = ignore_case ? (ws_strcasecmp(A.items[a - 1], B.items[b - 1]) == 0)
-                                 : (strcmp(A.items[a - 1], B.items[b - 1]) == 0);
+            int eq = diff_text_eq(&A, a - 1, n, no_nl_a, &B, b - 1, m, no_nl_b, ignore_case, ignore_ws);
             if (eq) lcs[(a - 1) * cols + (b - 1)] = lcs[a * cols + b] + 1;
             else {
                 int x = lcs[a * cols + (b - 1)], y = lcs[(a - 1) * cols + b];
@@ -1066,8 +1398,7 @@ int applet_diff(int argc, char **argv) {
     diffop *ops = (diffop *)xcalloc(n + m + 1, sizeof(diffop));
     size_t nops = 0, a = 0, b = 0;
     while (a < n && b < m) {
-        int eq = ignore_case ? (ws_strcasecmp(A.items[a], B.items[b]) == 0)
-                             : (strcmp(A.items[a], B.items[b]) == 0);
+        int eq = diff_text_eq(&A, a, n, no_nl_a, &B, b, m, no_nl_b, ignore_case, ignore_ws);
         if (eq) {
             ops[nops].type = ' ';
             ops[nops].ai = (int)a;
@@ -1102,9 +1433,21 @@ int applet_diff(int argc, char **argv) {
         nops++;
     }
     int changed = 0;
-    for (size_t k = 0; k < nops; k++)
-        if (ops[k].type != ' ') changed = 1;
-    if (changed) diff_emit(na, nb, &A, &B, ops, nops, context ? 2 : (unified ? 1 : 0));
+    for (size_t k = 0; k < nops;) {
+        if (ops[k].type == ' ') {
+            k++;
+            continue;
+        }
+        size_t e = k;
+        while (e < nops && ops[e].type != ' ') e++;
+        if (!ignore_blank || !diff_block_blank(&A, &B, ops, k, e)) changed = 1;
+        k = e;
+    }
+    if (changed)
+        diff_emit(na, nb, &A, &B, ops, nops, context ? 2 : (unified ? 1 : 0), n, m, no_nl_a, no_nl_b,
+                  ignore_blank);
+    else if (report_same)
+        outf("Files %s and %s are identical\n", na, nb);
     xfree(ops);
     xfree(lcs);
     sv_free(&A);

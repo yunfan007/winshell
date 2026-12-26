@@ -11,14 +11,14 @@
 \toprule
 \textbf{程序} & \textbf{中位数} & \textbf{最小值} & \textbf{说明} \\
 \midrule
-\code{winshell -c true} & 40.7 & 38.0 & 约 0.94 MiB，静态初始化少，无脚本预读 \\
+\code{winshell -c true} & 40.7 & 38.0 & 约 1.34 MiB，静态初始化少，无脚本预读 \\
 \code{cmd /c exit} & 65.7 & 59.0 & 系统自带，但启动时要加载更多组件 \\
 \code{bash -c true}（Git bash） & 136.3 & 114.7 & 需要加载 MSYS2 运行时并做 POSIX 路径初始化 \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-WinShell 比 \code{cmd} 还快一点，主要因为它不做自动补全、不读注册表里的 AutoRun、也不加载任何脚本；代价是交互功能比成熟的 shell 少。
+WinShell 比 \code{cmd} 还快一点，主要因为它不读注册表里的 AutoRun、也不加载任何脚本；TAB 补全只在交互模式按键时按需扫描 \code{PATH}，不进入 \code{-c} 启动路径。
 
 \section{吞吐}
 
@@ -49,15 +49,15 @@ WinShell 比 \code{cmd} 还快一点，主要因为它不做自动补全、不�
 \toprule
 \textbf{文件} & \textbf{字节} & \textbf{构成} \\
 \midrule
-\file{winshell.exe} & 746,496 & 33 个源文件、104 个 applet、143 条手册文本、图标与版本资源 \\
-\file{winshelld.exe} & 161,792 & 守护进程与协议编解码 \\
-\file{winshell-installer.exe} & 5,143,552 & Rust + egui，含字体、GL 后端与内嵌的两个载荷 \\
+\file{winshell.exe} & 1,407,372 & 37 个源文件、107 个 applet、中文手册文本、行编辑器与补全逻辑、图标与版本资源 \\
+\file{winshelld.exe} & 230,766 & 守护进程与协议编解码 \\
+\file{winshell-1.2.0-setup.exe} & 5,323,264 & GNU 工具链（GCC 链接 + \code{windres}）+ Rust/egui，含字体、GL 后端与内嵌的两个载荷 \\
 \file{winshell.ico} & 122,628 & 16/32/48/64 的 BMP 条目加 256 的 PNG 条目 \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-主程序约 0.94 MiB 里有相当一部分是中文手册（1,134 行源码，编译后是几十 KB 的字符串常量）。这是刻意的：帮助文档与实现一起发布，用户断网也能查。
+主程序约 1.34 MiB 里有相当一部分是中文手册（1,650 余行源码，编译后是几十 KB 的字符串常量）。这是刻意的：帮助文档与实现一起发布，用户断网也能查。
 
 % ================================================================ 第 12 章
 

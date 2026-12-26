@@ -206,6 +206,51 @@ typedef struct {
         by_size, classify, slash, inode;
 } lsopts;
 
+static char *readlink_raw(const char *path);
+
+static unsigned long long ls_nlink_of(const char *path) {
+    wchar_t *w = path_to_win(path);
+    if (!w) return 1;
+    HANDLE h = CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    xfree(w);
+    if (h == INVALID_HANDLE_VALUE) return 1;
+    BY_HANDLE_FILE_INFORMATION bi;
+    unsigned long long n = 1;
+    if (GetFileInformationByHandle(h, &bi) && bi.nNumberOfLinks > 0)
+        n = (unsigned long long)bi.nNumberOfLinks;
+    CloseHandle(h);
+    return n;
+}
+
+/* -F/-p 的类型后缀；与 stat / chmod 共用同一套权限位来源，避免 chmod 755
+   之后 ls -F 不认可执行位的分叉。 */
+static char ls_mark(const lsopts *o, const char *path, const direntry *e) {
+    if (o->classify) {
+        if (e->is_link) return '@';
+        if (e->is_dir) return '/';
+        if (mode_bits_of(path, e) & 0111UL) return '*';
+        return 0;
+    }
+    if (o->slash && e->is_dir) return '/';
+    return 0;
+}
+
+static void ls_display_name(strbuf *b, const char *name, const char *path, const direntry *e,
+                            const lsopts *o, int long_fmt) {
+    sb_adds(b, name);
+    char m = ls_mark(o, path, e);
+    if (m) sb_addc(b, m);
+    if (long_fmt && e->is_link) {
+        char *t = readlink_raw(path);
+        if (t) {
+            sb_adds(b, " -> ");
+            sb_adds(b, t);
+            xfree(t);
+        }
+    }
+}
+
 /* `ls -i` 要一个“inode 号”：Windows 没有 inode，用卷序列号 + 文件索引拼一个
    在单机上稳定且唯一的 64 位数字，语义上等价于 (dev, ino)。 */
 static unsigned long long ls_file_id(const char *full) {
@@ -331,7 +376,10 @@ static int ls_one_dir(const char *path, lsopts *o, int header) {
             char mode[12];
             char *full = path_join(path, ents[i].name);
             mode_str(full, &ents[i].e, mode);
-            xfree(full);
+            unsigned long long nlink = ls_nlink_of(full);
+            strbuf disp;
+            sb_init(&disp);
+            ls_display_name(&disp, ents[i].name, full, &ents[i].e, o, 1);
             strbuf t;
             sb_init(&t);
             ls_time_str(ents[i].e.mtime, &t);
@@ -340,26 +388,26 @@ static int ls_one_dir(const char *path, lsopts *o, int header) {
             if (o->human) human_size(ents[i].e.size, &sz);
             else sb_printf(&sz, "%llu", ents[i].e.size);
             if (o->inode) {
-                char *fullp = path_join(path, ents[i].name);
-                outf("%9llu ", ls_file_id(fullp));
-                xfree(fullp);
+                outf("%9llu ", ls_file_id(full));
             }
-            outf("%s %d %-*s %-*s %*s %s %s%s\n", mode, 1, (int)uw, ws_user_name(), (int)gw,
-                 ws_group_name(), (int)sw, sb_cstr(&sz), sb_cstr(&t), ents[i].name,
-                 (o->classify && ents[i].e.is_dir) ? "/" : "");
+            outf("%s %llu %-*s %-*s %*s %s %s\n", mode, nlink, (int)uw, ws_user_name(), (int)gw,
+                 ws_group_name(), (int)sw, sb_cstr(&sz), sb_cstr(&t), sb_cstr(&disp));
+            xfree(full);
             sb_free(&t);
             sb_free(&sz);
+            sb_free(&disp);
         }
     } else if (o->one || !fs_is_stdout_console()) {
         for (size_t i = 0; i < n; i++) {
-            if (o->inode) {
-                char *fullp = path_join(path, ents[i].name);
-                outf("%9llu ", ls_file_id(fullp));
-                xfree(fullp);
-            }
+            char *full = path_join(path, ents[i].name);
+            if (o->inode) outf("%9llu ", ls_file_id(full));
             out(ents[i].name);
-            if (o->classify && ents[i].e.is_dir) out("/");
-            else if (o->slash && ents[i].e.is_dir) out("/");
+            char m = ls_mark(o, full, &ents[i].e);
+            if (m) {
+                char mb[2] = {m, 0};
+                out(mb);
+            }
+            xfree(full);
             out("\n");
         }
     } else {
@@ -376,8 +424,17 @@ static int ls_one_dir(const char *path, lsopts *o, int header) {
             for (size_t c = 0; c < cols; c++) {
                 size_t idx = c * rows + r;
                 if (idx >= n) continue;
-                out(ents[idx].name);
-                size_t l = strlen(ents[idx].name);
+                const char *nm = ents[idx].name;
+                size_t l = strlen(nm);
+                char *full = path_join(path, nm);
+                char m = ls_mark(o, full, &ents[idx].e);
+                xfree(full);
+                out(nm);
+                if (m) {
+                    char mb[2] = {m, 0};
+                    out(mb);
+                    l++;
+                }
                 if (c + 1 < cols && idx + rows < n) {
                     for (size_t k = l; k < width; k++) out(" ");
                 } else {
@@ -407,6 +464,31 @@ static int ls_one_dir(const char *path, lsopts *o, int header) {
  * 用法：ls [-alhRt] [路径...]
  * 要点：不显示 ACL；符号链接以 -> 标注目标。
  */
+static const lsopts *g_ls_operand_opts;
+static int ls_operand_cmp(const void *a, const void *b) {
+    const char *pa = *(const char *const *)a;
+    const char *pb = *(const char *const *)b;
+    const lsopts *o = g_ls_operand_opts;
+    if (o && (o->by_time || o->by_size)) {
+        direntry ea, eb;
+        memset(&ea, 0, sizeof ea);
+        memset(&eb, 0, sizeof eb);
+        int ha = ws_entry_info(pa, &ea) == 0;
+        int hb = ws_entry_info(pb, &eb) == 0;
+        if (ha && hb) {
+            int c = 0;
+            if (o->by_time) {
+                unsigned long long ta = ls_ft64(ea.mtime), tb = ls_ft64(eb.mtime);
+                if (ta != tb) c = ta < tb ? 1 : -1;
+            } else if (ea.size != eb.size) {
+                c = ea.size < eb.size ? 1 : -1;
+            }
+            if (c != 0) return c;
+        }
+    }
+    return strcmp(pa, pb);
+}
+
 int applet_ls(int argc, char **argv) {
     lsopts o;
     memset(&o, 0, sizeof(o));
@@ -448,10 +530,32 @@ int applet_ls(int argc, char **argv) {
     /* GNU 在 -R 时给每个目录都打一行 "dir:" 头，即使只给了一个目录 */
     int header = multi || o.recursive;
     int printed = 0;
-    for (int k = i; k < argc; k++) {
-        const char *path = argv[k];
-        direntry probe;
-        int have = (ws_entry_info(path, &probe) == 0);
+    int nops = argc - i;
+    char **ord = (char **)xmalloc((size_t)nops * sizeof(char *));
+    for (int k = 0; k < nops; k++) ord[k] = argv[i + k];
+    if (nops > 1) {
+        g_ls_operand_opts = &o;
+        qsort(ord, (size_t)nops, sizeof(char *), ls_operand_cmp);
+        g_ls_operand_opts = NULL;
+    }
+    if (o.reverse) {
+        for (int a = 0, b = nops - 1; a < b; a++, b--) {
+            char *tmp = ord[a];
+            ord[a] = ord[b];
+            ord[b] = tmp;
+        }
+    }
+    /* GNU ls：多个操作数时先列普通文件，再列目录（目录各自带 "dir:" 头） */
+    for (int phase = 0; phase < 2; phase++) {
+        if (o.dir_self && phase) break;
+        for (int k = 0; k < nops; k++) {
+            const char *path = ord[k];
+            direntry probe;
+            int have = (ws_entry_info(path, &probe) == 0);
+            if (!o.dir_self) {
+                if (phase == 0 && !(have && !probe.is_dir)) continue;
+                if (phase == 1 && have && !probe.is_dir) continue;
+            }
         if (o.dir_self) {
             if (!have) {
                 errf("ls: cannot access '%s': No such file or directory\n", path);
@@ -462,15 +566,28 @@ int applet_ls(int argc, char **argv) {
                 char mode[12];
                 probe.name = path_basename(path);
                 mode_str(path, &probe, mode);
-                strbuf t;
+                strbuf t, sz, disp;
                 sb_init(&t);
+                sb_init(&sz);
+                sb_init(&disp);
                 ls_time_str(probe.mtime, &t);
-                outf("%s %d %s %s %llu %s %s\n", mode, 1, ws_user_name(), ws_group_name(),
-                     probe.size, sb_cstr(&t), path);
+                if (o.human) human_size(probe.size, &sz);
+                else sb_printf(&sz, "%llu", probe.size);
+                ls_display_name(&disp, path, path, &probe, &o, 1);
+                outf("%s %llu %s %s %s %s %s\n", mode, ls_nlink_of(path), ws_user_name(),
+                     ws_group_name(), sb_cstr(&sz), sb_cstr(&t), sb_cstr(&disp));
                 sb_free(&t);
+                sb_free(&sz);
+                sb_free(&disp);
                 xfree(probe.name);
             } else {
-                outf("%s\n", path);
+                out(path);
+                char m = ls_mark(&o, path, &probe);
+                if (m) {
+                    char mb[2] = {m, 0};
+                    out(mb);
+                }
+                out("\n");
             }
             printed = 1;
             continue;
@@ -482,15 +599,28 @@ int applet_ls(int argc, char **argv) {
                 char mode[12];
                 probe.name = path_basename(path);
                 mode_str(path, &probe, mode);
-                strbuf t;
+                strbuf t, sz, disp;
                 sb_init(&t);
+                sb_init(&sz);
+                sb_init(&disp);
                 ls_time_str(probe.mtime, &t);
-                outf("%s %d %s %s %llu %s %s\n", mode, 1, ws_user_name(), ws_group_name(),
-                     probe.size, sb_cstr(&t), path);
+                if (o.human) human_size(probe.size, &sz);
+                else sb_printf(&sz, "%llu", probe.size);
+                ls_display_name(&disp, path, path, &probe, &o, 1);
+                outf("%s %llu %s %s %s %s %s\n", mode, ls_nlink_of(path), ws_user_name(),
+                     ws_group_name(), sb_cstr(&sz), sb_cstr(&t), sb_cstr(&disp));
                 sb_free(&t);
+                sb_free(&sz);
+                sb_free(&disp);
                 xfree(probe.name);
             } else {
-                outf("%s%s\n", path, (o.classify && probe.is_link) ? "@" : "");
+                out(path);
+                char m = ls_mark(&o, path, &probe);
+                if (m) {
+                    char mb[2] = {m, 0};
+                    out(mb);
+                }
+                out("\n");
             }
             printed = 1;
             continue;
@@ -505,7 +635,9 @@ int applet_ls(int argc, char **argv) {
         if (printed) out("\n");
         status |= ls_one_dir(path, &o, header);
         printed = 1;
+        }
     }
+    xfree(ord);
     return status;
 }
 
@@ -555,6 +687,20 @@ int applet_cat(int argc, char **argv) {
             i++;
             continue;
         }
+        {
+            BY_HANDLE_FILE_INFORMATION in_bi, out_bi;
+            if (GetFileInformationByHandle(h, &in_bi) &&
+                GetFileInformationByHandle(ws_io->outh, &out_bi) &&
+                in_bi.dwVolumeSerialNumber == out_bi.dwVolumeSerialNumber &&
+                in_bi.nFileIndexHigh == out_bi.nFileIndexHigh &&
+                in_bi.nFileIndexLow == out_bi.nFileIndexLow) {
+                errf("cat: %s: input file is output file\n", path);
+                if (h != ws_io->in) fs_close(h);
+                status = 1;
+                i++;
+                continue;
+            }
+        }
         /* Stream instead of slurping: `cat huge | head -n 1` must notice that
            its reader is gone (and Windows reports that as a failed write, so
            the only way to see it is to write while reading). */
@@ -565,8 +711,10 @@ int applet_cat(int argc, char **argv) {
             size_t got = 0;
             int rc = fs_read_chunk(h, chunk, 65536, &got);
             if (rc < 0) {
-                errf("cat: %s: %s\n", path, ws_strerror());
-                status = 1;
+                if (!ws_cancel_requested()) {
+                    errf("cat: %s: %s\n", path, ws_strerror());
+                    status = 1;
+                }
                 break;
             }
             if (rc == 0) break;
@@ -633,6 +781,43 @@ int applet_cat(int argc, char **argv) {
 }
 
 /* ------------------------------------------------------------------- cp */
+
+static char *readlink_raw(const char *path);
+
+/* -P/-d：复制符号链接本身，而不是跟随它把目标内容写成普通文件 */
+static int copy_symlink_file(const char *src, const char *dst, int verbose) {
+    char *target = readlink_raw(src);
+    if (!target) {
+        errf("cp: cannot read symbolic link '%s'\n", src);
+        return -1;
+    }
+    wchar_t *wt = path_to_win(target);
+    wchar_t *wd = path_to_win(dst);
+    if (!wt || !wd) {
+        xfree(target);
+        xfree(wt);
+        xfree(wd);
+        errf("cp: invalid path\n");
+        return -1;
+    }
+    if (GetFileAttributesW(wd) != INVALID_FILE_ATTRIBUTES) DeleteFileW(wd);
+    BOOL ok = CreateSymbolicLinkW(wd, wt, 0x2 /* ALLOW_UNPRIVILEGED_CREATE */);
+    if (!ok) {
+        DWORD attr = GetFileAttributesW(wd);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) ok = TRUE;
+    }
+    DWORD err = GetLastError();
+    xfree(target);
+    xfree(wt);
+    xfree(wd);
+    if (!ok) {
+        errf("cp: cannot create symbolic link '%s': %s\n", dst,
+             err == 1314 ? "Operation not permitted" : ws_strerror());
+        return -1;
+    }
+    if (verbose) outf("'%s' -> '%s'\n", src, dst);
+    return 0;
+}
 
 static int copy_file(const char *src, const char *dst, int force, int preserve, int verbose,
                      int update) {
@@ -766,23 +951,53 @@ static int copy_tree(const char *src, const char *dst, int force, int preserve, 
  */
 int applet_cp(int argc, char **argv) {
     int recursive = 0, force = 0, preserve = 0, verbose = 0, no_clobber = 0, update = 0;
+    int deref = 1, no_target_dir = 0;
+    const char *target_dir = NULL;
     int i = 1;
     for (; i < argc; i++) {
-        if (argv[i][0] != '-' || !argv[i][1]) break;
-        if (strcmp(argv[i], "--") == 0) {
+        const char *a = argv[i];
+        if (a[0] != '-' || !a[1]) break;
+        if (strcmp(a, "--") == 0) {
             i++;
             break;
         }
-        for (const char *p = argv[i] + 1; *p; p++) {
+        if (strcmp(a, "--target-directory") == 0 && i + 1 < argc) {
+            target_dir = argv[++i];
+            continue;
+        }
+        if (strncmp(a, "--target-directory=", 19) == 0) {
+            target_dir = a + 19;
+            continue;
+        }
+        if (strcmp(a, "--no-dereference") == 0) { deref = 0; continue; }
+        if (strcmp(a, "--dereference") == 0) { deref = 1; continue; }
+        if (strcmp(a, "--no-target-directory") == 0) { no_target_dir = 1; continue; }
+        if (a[0] == '-' && a[1] == 't' && a[2]) {
+            target_dir = a + 2;
+            continue;
+        }
+        if (a[0] == '-' && a[1] == 't' && !a[2]) {
+            if (i + 1 >= argc) {
+                errf("cp: option requires an argument -- 't'\n");
+                return 1;
+            }
+            target_dir = argv[++i];
+            continue;
+        }
+        for (const char *p = a + 1; *p; p++) {
             switch (*p) {
             case 'r':
-            case 'R':
-            case 'a': recursive = 1; if (*p == 'a') { preserve = 1; recursive = 1; } break;
+            case 'R': recursive = 1; break;
+            case 'a': recursive = 1; preserve = 1; deref = 0; break;
             case 'f': force = 1; break;
             case 'p': preserve = 1; break;
             case 'v': verbose = 1; break;
             case 'n': no_clobber = 1; break;
             case 'u': update = 1; break;
+            case 'P': deref = 0; break;
+            case 'L': deref = 1; break;
+            case 'd': deref = 0; preserve = 1; break;
+            case 'T': no_target_dir = 1; break;
             case 'i': break;
             default:
                 errf("cp: invalid option -- '%c'\n", *p);
@@ -790,20 +1005,54 @@ int applet_cp(int argc, char **argv) {
             }
         }
     }
-    int n = argc - i;
-    if (n < 2) {
+    if (argc - i < 1) {
         errf("cp: missing file operand\n");
         return 1;
     }
-    const char *dst = argv[argc - 1];
-    int status = 0;
-    int dst_is_dir = ws_is_dir(dst);
-    if (n > 2 && !dst_is_dir) {
-        errf("cp: target '%s' is not a directory\n", dst);
-        return 1;
+    const char *dst;
+    int src_begin = i, src_end;
+    int dst_is_dir;
+    if (target_dir) {
+        dst = target_dir;
+        src_end = argc;
+        dst_is_dir = ws_is_dir(dst);
+        if (!dst_is_dir) {
+            errf("cp: target directory '%s': No such file or directory\n", dst);
+            return 1;
+        }
+    } else {
+        if (argc - i < 2) {
+            errf("cp: missing destination file operand after '%s'\n", argv[i]);
+            return 1;
+        }
+        dst = argv[argc - 1];
+        src_end = argc - 1;
+        dst_is_dir = no_target_dir ? 0 : ws_is_dir(dst);
+        if (src_end - src_begin > 1 && !ws_is_dir(dst)) {
+            errf("cp: target '%s' is not a directory\n", dst);
+            return 1;
+        }
     }
-    for (int k = i; k < argc - 1; k++) {
+    int status = 0;
+    for (int k = src_begin; k < src_end; k++) {
         const char *src = argv[k];
+        char *lt = readlink_raw(src);
+        int is_link = lt != NULL;
+        xfree(lt);
+        if (is_link && !deref) {
+            int rc;
+            if (dst_is_dir) {
+                char *base = path_basename(src);
+                char *target = path_join(dst, base);
+                xfree(base);
+                rc = copy_symlink_file(src, target, verbose);
+                xfree(target);
+            } else {
+                rc = copy_symlink_file(src, dst, verbose);
+            }
+            if (rc < 0) status = 1;
+            continue;
+        }
         if (!ws_file_exists(src)) {
             errf("cp: cannot stat '%s': No such file or directory\n", src);
             status = 1;
@@ -815,8 +1064,6 @@ int applet_cp(int argc, char **argv) {
             continue;
         }
         if (no_clobber) {
-            /* path_basename returns an owned string; path_join copies it, so
-               the temporary has to be released or every skipped cp -n leaks. */
             char *base = dst_is_dir ? path_basename(src) : NULL;
             char *target = dst_is_dir ? path_join(dst, base) : xstrdup(dst);
             xfree(base);
@@ -840,14 +1087,36 @@ int applet_cp(int argc, char **argv) {
 
 int applet_mv(int argc, char **argv) {
     int force = 0, verbose = 0, no_clobber = 0;
+    const char *target_dir = NULL;
     int i = 1;
     for (; i < argc; i++) {
-        if (argv[i][0] != '-' || !argv[i][1]) break;
-        if (strcmp(argv[i], "--") == 0) {
+        const char *a = argv[i];
+        if (a[0] != '-' || !a[1]) break;
+        if (strcmp(a, "--") == 0) {
             i++;
             break;
         }
-        for (const char *p = argv[i] + 1; *p; p++) {
+        if (strcmp(a, "--target-directory") == 0 && i + 1 < argc) {
+            target_dir = argv[++i];
+            continue;
+        }
+        if (strncmp(a, "--target-directory=", 19) == 0) {
+            target_dir = a + 19;
+            continue;
+        }
+        if (a[0] == '-' && a[1] == 't' && a[2]) {
+            target_dir = a + 2;
+            continue;
+        }
+        if (a[0] == '-' && a[1] == 't' && !a[2]) {
+            if (i + 1 >= argc) {
+                errf("mv: option requires an argument -- 't'\n");
+                return 1;
+            }
+            target_dir = argv[++i];
+            continue;
+        }
+        for (const char *p = a + 1; *p; p++) {
             switch (*p) {
             case 'f': force = 1; break;
             case 'v': verbose = 1; break;
@@ -859,14 +1128,31 @@ int applet_mv(int argc, char **argv) {
             }
         }
     }
-    if (argc - i < 2) {
-        errf("mv: missing file operand\n");
+    const char *dst;
+    int src_begin = i, src_end;
+    int dst_is_dir;
+    if (target_dir) {
+        dst = target_dir;
+        src_end = argc;
+    } else {
+        if (argc - i < 2) {
+            errf("mv: missing file operand\n");
+            return 1;
+        }
+        dst = argv[argc - 1];
+        src_end = argc - 1;
+    }
+    dst_is_dir = ws_is_dir(dst);
+    if (target_dir && !dst_is_dir) {
+        errf("mv: target directory '%s': No such file or directory\n", dst);
         return 1;
     }
-    const char *dst = argv[argc - 1];
-    int dst_is_dir = ws_is_dir(dst);
+    if (!target_dir && src_end - src_begin > 1 && !dst_is_dir) {
+        errf("mv: target '%s' is not a directory\n", dst);
+        return 1;
+    }
     int status = 0;
-    for (int k = i; k < argc - 1; k++) {
+    for (int k = src_begin; k < src_end; k++) {
         const char *src = argv[k];
         /* Same ownership rule as cp above: release the temporary basename. */
         char *base = dst_is_dir ? path_basename(src) : NULL;
@@ -1037,12 +1323,21 @@ int applet_rm(int argc, char **argv) {
         wchar_t *w = path_to_win(path);
         DWORD attr = GetFileAttributesW(w);
         if (attr == INVALID_FILE_ATTRIBUTES) {
-            if (!force) {
-                errf("rm: cannot remove '%s': No such file or directory\n", path);
-                status = 1;
+            /* A dangling symlink has no reachable target, so GetFileAttributesW
+               fails even though the link itself still exists and must be
+               removable by rm. */
+            char *lt = readlink_raw(path);
+            if (lt) {
+                xfree(lt);
+                attr = FILE_ATTRIBUTE_REPARSE_POINT;
+            } else {
+                if (!force) {
+                    errf("rm: cannot remove '%s': No such file or directory\n", path);
+                    status = 1;
+                }
+                xfree(w);
+                continue;
             }
-            xfree(w);
-            continue;
         }
         if (interactive && !force) {
             const char *kind = (attr & FILE_ATTRIBUTE_DIRECTORY) ? "directory"
@@ -1223,8 +1518,7 @@ int applet_mkdir(int argc, char **argv) {
             if (!CreateDirectoryW(w, NULL)) {
                 DWORD err = GetLastError();
                 int frc = 1;
-                if ((err == ERROR_ACCESS_DENIED || err == ERROR_PATH_NOT_FOUND) &&
-                    ws_elevate_forward(argc, argv, &frc)) {
+                if (err == ERROR_ACCESS_DENIED && ws_elevate_forward(argc, argv, &frc)) {
                     status |= frc;
                     xfree(w);
                     continue;
@@ -1323,6 +1617,28 @@ static void epoch_to_ft(long long epoch, FILETIME *ft) {
     ft->dwHighDateTime = (DWORD)(v >> 32);
 }
 
+/* 让 CRT 的 mktime 看到 shell 的 TZ（与 date 的 tz_take/tz_restore 一致）。 */
+static char *touch_tz_begin(void) {
+    const char *tz = g_shell ? var_get(&g_shell->vars, "TZ") : NULL;
+    if (!tz || !*tz) tz = getenv("TZ");
+    if (!tz || !*tz) return NULL;
+    const char *cur = getenv("TZ");
+    char *saved = cur ? xstrdup(cur) : NULL;
+    ws_putenv("TZ", tz);
+    ws_tzset();
+    return saved;
+}
+
+static void touch_tz_end(char *saved) {
+    if (saved) {
+        ws_putenv("TZ", saved);
+        xfree(saved);
+    } else {
+        ws_putenv("TZ", "");
+    }
+    ws_tzset();
+}
+
 /* touch -t [[CC]YY]MMDDhhmm[.ss]，按本地时间解释（与 GNU 相同） */
 static int touch_parse_stamp(const char *s, FILETIME *out) {
     int len = (int)strlen(s);
@@ -1410,6 +1726,7 @@ static int touch_parse_iso(const char *s, FILETIME *out) {
  */
 int applet_touch(int argc, char **argv) {
     int no_create = 0, verbose = 0;
+    int want_atime = 0, want_mtime = 0;
     int have_stamp = 0;
     FILETIME stamp = {0};
     const char *ref = NULL;
@@ -1425,8 +1742,8 @@ int applet_touch(int argc, char **argv) {
             switch (*p) {
             case 'c': no_create = 1; break;
             case 'v': verbose = 1; break;
-            case 'a':
-            case 'm': break;
+            case 'a': want_atime = 1; break;
+            case 'm': want_mtime = 1; break;
             case 't':
             case 'r':
             case 'd': {
@@ -1436,7 +1753,10 @@ int applet_touch(int argc, char **argv) {
                     return 1;
                 }
                 if (*p == 't') {
-                    if (touch_parse_stamp(v, &stamp) < 0) {
+                    char *tzs = touch_tz_begin();
+                    int prc = touch_parse_stamp(v, &stamp);
+                    touch_tz_end(tzs);
+                    if (prc < 0) {
                         errf("touch: invalid date format '%s'\n", v);
                         return 1;
                     }
@@ -1444,7 +1764,10 @@ int applet_touch(int argc, char **argv) {
                 } else if (*p == 'r') {
                     ref = v;
                 } else {
-                    if (touch_parse_iso(v, &stamp) < 0) {
+                    char *tzs = touch_tz_begin();
+                    int prc = touch_parse_iso(v, &stamp);
+                    touch_tz_end(tzs);
+                    if (prc < 0) {
                         errf("touch: invalid date format '%s'\n", v);
                         return 1;
                     }
@@ -1474,6 +1797,8 @@ int applet_touch(int argc, char **argv) {
         CloseHandle(rh);
         have_stamp = 1;
     }
+    int set_atime = want_atime || !want_mtime;
+    int set_mtime = want_mtime || !want_atime;
     if (i >= argc) {
         errf("touch: missing file operand\n");
         return 1;
@@ -1509,7 +1834,7 @@ int applet_touch(int argc, char **argv) {
         FILETIME ft;
         if (have_stamp) ft = stamp;
         else GetSystemTimeAsFileTime(&ft);
-        SetFileTime(h, NULL, &ft, &ft);
+        SetFileTime(h, NULL, set_atime ? &ft : NULL, set_mtime ? &ft : NULL);
         CloseHandle(h);
         xfree(w);
         if (verbose) outf("touch '%s'\n", argv[i]);
@@ -1670,8 +1995,9 @@ static int current_mode(const char *path) {
     return isdir ? (int)(bits | 0111) : (int)bits;
 }
 
-/* 逐子句解析 u/g/o/a + - = 权限，who 每遇到逗号重置（GNU 语义） */
-static int symbolic_mode(int cur, const char *spec) {
+/* 逐子句解析 u/g/o/a + - = 权限，who 每遇到逗号重置（GNU 语义）。
+ * X 只在目录或当前已有任一执行位时才生效（所以对普通 644 文件 a+X 不加 x）。 */
+static int symbolic_mode(int cur, const char *spec, int isdir) {
     int mode = cur;
     const char *p = spec;
     while (*p) {
@@ -1686,13 +2012,15 @@ static int symbolic_mode(int cur, const char *spec) {
         if (!who) who = 7;
         while (*p && *p != ',') {
             int op = *p++;
-            int perm = 0;
+            int perm = 0, upper_x = 0;
             while (*p && *p != ',' && *p != '+' && *p != '-' && *p != '=') {
                 if (*p == 'r') perm |= 4;
                 else if (*p == 'w') perm |= 2;
-                else if (*p == 'x' || *p == 'X') perm |= 1;
+                else if (*p == 'x') perm |= 1;
+                else if (*p == 'X') upper_x = 1;
                 p++;
             }
+            if (upper_x && (isdir || (mode & 0111))) perm |= 1;
             if (op == '+') {
                 if (who & 1) mode |= perm << 6;
                 if (who & 2) mode |= perm << 3;
@@ -1775,9 +2103,15 @@ int applet_chmod(int argc, char **argv) {
     if (modestr[0] >= '0' && modestr[0] <= '7') fixed = (int)strtol(modestr, NULL, 8);
     int status = 0;
     for (; i < argc; i++) {
-        int bits = fixed >= 0 ? fixed : symbolic_mode(current_mode(argv[i]), modestr);
+        if (!ws_file_exists(argv[i])) {
+            errf("chmod: cannot access '%s': No such file or directory\n", argv[i]);
+            status = 1;
+            continue;
+        }
+        int isdir = ws_is_dir(argv[i]);
+        int bits = fixed >= 0 ? fixed : symbolic_mode(current_mode(argv[i]), modestr, isdir);
         int st = 0;
-        if (recursive && ws_is_dir(argv[i])) st = chmod_tree(argv[i], bits, verbose);
+        if (recursive && isdir) st = chmod_tree(argv[i], bits, verbose);
         int one = apply_mode_bits(argv[i], bits, verbose);
         if (one < 0 || st < 0) {
             /* a cached sudo session turns "permission denied" into the real
@@ -1908,6 +2242,11 @@ static int chown_common(int argc, char **argv, int group_only, const char *name)
                          ? chown_tree(argv[i], owner, group, verbose)
                          : set_owner_group(argv[i], owner, group, verbose);
             if (rc != 0) {
+                if (!ws_file_exists(argv[i])) {
+                    errf("%s: cannot access '%s': No such file or directory\n", name, argv[i]);
+                    status = 1;
+                    continue;
+                }
                 int frc = 1;
                 if (ws_elevate_forward(argc, argv, &frc)) {
                     status = frc;
@@ -1934,7 +2273,8 @@ int applet_chgrp(int argc, char **argv) { return chown_common(argc, argv, 1, "ch
    those are the closest thing Windows has to the POSIX dev/ino pair, so unlike
    the uid/gid fields they are not made up. */
 static int stat_ids(const wchar_t *wpath, DWORD attrs, unsigned long long *dev,
-                    unsigned long long *ino, unsigned long long *blocks) {
+                    unsigned long long *ino, unsigned long long *blocks,
+                    unsigned long *nlink) {
     DWORD flags = FILE_FLAG_BACKUP_SEMANTICS;
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     HANDLE h = CreateFileW(wpath, FILE_READ_ATTRIBUTES,
@@ -1951,12 +2291,15 @@ static int stat_ids(const wchar_t *wpath, DWORD attrs, unsigned long long *dev,
     if (!ok) return -1;
     *dev = bi.dwVolumeSerialNumber;
     *ino = ((unsigned long long)bi.nFileIndexHigh << 32) | bi.nFileIndexLow;
+    /* NTFS 硬链接计数：ln 建出的多个目录项共用同一个 file index，链接数应为 2 */
+    *nlink = bi.nNumberOfLinks ? (unsigned long)bi.nNumberOfLinks : 1;
     return 0;
 }
 
 typedef struct {
     const char *path;
     unsigned long long size, blocks, dev, ino;
+    unsigned long nlink;
     unsigned long mode;
     int is_dir;
     time_t mtime, atime, ctime;
@@ -1964,17 +2307,102 @@ typedef struct {
     char owner[128];
     unsigned long uid, gid;
     char gname[128];
+    int is_link;
+    char link_target[1024];
 } statinfo;
 
-
-static int stat_fill(const char *path, statinfo *st) {
+/* `deref` == 0 (stat's default) reports the symlink itself; -L follows it. */
+static int stat_fill(const char *path, statinfo *st, int deref) {
     memset(st, 0, sizeof(*st));
     st->path = path;
+    if (!deref) {
+        char *lt = readlink_raw(path);
+        if (lt) {
+            st->is_link = 1;
+            st->is_dir = 0;
+            st->size = strlen(lt);
+            ws_strcpy_trunc(st->link_target, sizeof(st->link_target), lt);
+            xfree(lt);
+            wchar_t *lw = path_to_win(path);
+            unsigned long long blocks = 0;
+            unsigned long nlink = 1;
+            if (lw) {
+                HANDLE lh = CreateFileW(lw, FILE_READ_ATTRIBUTES,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        NULL, OPEN_EXISTING,
+                                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                        NULL);
+                xfree(lw);
+                if (lh != INVALID_HANDLE_VALUE) {
+                    BY_HANDLE_FILE_INFORMATION bi;
+                    if (GetFileInformationByHandle(lh, &bi)) {
+                        st->atime = (time_t)filetime_to_unix(bi.ftLastAccessTime);
+                        st->mtime = (time_t)filetime_to_unix(bi.ftLastWriteTime);
+                        st->ctime = (time_t)filetime_to_unix(bi.ftCreationTime);
+                        st->dev = bi.dwVolumeSerialNumber;
+                        st->ino = ((unsigned long long)bi.nFileIndexHigh << 32) | bi.nFileIndexLow;
+                        nlink = bi.nNumberOfLinks ? (unsigned long)bi.nNumberOfLinks : 1;
+                    }
+                    FILE_STANDARD_INFO si;
+                    if (GetFileInformationByHandleEx(lh, FileStandardInfo, &si, sizeof(si)))
+                        blocks = (unsigned long long)(si.AllocationSize.QuadPart / 512);
+                    CloseHandle(lh);
+                }
+            }
+            st->nlink = nlink;
+            st->blocks = blocks;
+            unsigned long long aligned = ((st->size + 4095) / 4096) * 8;
+            if (st->blocks < aligned) st->blocks = aligned;
+            direntry e;
+            memset(&e, 0, sizeof(e));
+            e.name = path_basename(path);
+            e.attrs = FILE_ATTRIBUTE_REPARSE_POINT;
+            e.is_dir = 0;
+            e.is_link = 1;
+            st->mode = mode_bits_of(path, &e);
+            mode_str(path, &e, st->modestr);
+            xfree(e.name);
+            ws_identity me;
+            if (ws_ident(&me) == 0) {
+                ws_strcpy_trunc(st->owner, sizeof(st->owner), me.user);
+                ws_strcpy_trunc(st->gname, sizeof(st->gname), me.gname);
+                st->uid = me.uid;
+                st->gid = me.gid;
+            }
+            if (!st->owner[0]) ws_strcpy_trunc(st->owner, sizeof(st->owner), "unknown");
+            if (!st->gname[0]) ws_strcpy_trunc(st->gname, sizeof(st->gname), "unknown");
+            return 0;
+        }
+    }
     wchar_t *w = path_to_win(path);
     WIN32_FILE_ATTRIBUTE_DATA d;
     if (!GetFileAttributesExW(w, GetFileExInfoStandard, &d)) {
         xfree(w);
         return -1;
+    }
+    if (deref) {
+        /* GetFileAttributesExW follows the link for the type bits but keeps the
+           reparse point's zero size/timestamps; read the target handle for
+           those fields so stat -L matches GNU stat. */
+        char *lt = readlink_raw(path);
+        if (lt) {
+            xfree(lt);
+            HANDLE th = CreateFileW(w, FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            if (th != INVALID_HANDLE_VALUE) {
+                BY_HANDLE_FILE_INFORMATION bi;
+                if (GetFileInformationByHandle(th, &bi)) {
+                    d.dwFileAttributes = bi.dwFileAttributes;
+                    d.nFileSizeHigh = bi.nFileSizeHigh;
+                    d.nFileSizeLow = bi.nFileSizeLow;
+                    d.ftLastAccessTime = bi.ftLastAccessTime;
+                    d.ftLastWriteTime = bi.ftLastWriteTime;
+                    d.ftCreationTime = bi.ftCreationTime;
+                }
+                CloseHandle(th);
+            }
+        }
     }
     direntry e;
     memset(&e, 0, sizeof(e));
@@ -1987,7 +2415,8 @@ static int stat_fill(const char *path, statinfo *st) {
     xfree(e.name);
     st->is_dir = e.is_dir;
     st->size = ((unsigned long long)d.nFileSizeHigh << 32) | d.nFileSizeLow;
-    if (stat_ids(w, d.dwFileAttributes, &st->dev, &st->ino, &st->blocks) != 0) {
+    st->nlink = 1;
+    if (stat_ids(w, d.dwFileAttributes, &st->dev, &st->ino, &st->blocks, &st->nlink) != 0) {
         st->dev = 0;
         st->ino = 0;
         st->blocks = 0;
@@ -2042,18 +2471,26 @@ static void stat_format(const char *fmt, const statinfo *st, strbuf *out) {
         sb_reset(&tm);
         switch (*p) {
         case 'n': sb_adds(out, st->path); break;
-        case 'N': sb_printf(out, "'%s'", st->path); break;
+        case 'N':
+            if (st->is_link && st->link_target[0])
+                sb_printf(out, "'%s' -> '%s'", st->path, st->link_target);
+            else
+                sb_printf(out, "'%s'", st->path);
+            break;
         case 's': sb_printf(out, "%llu", st->size); break;
         case 'b': sb_printf(out, "%llu", st->blocks); break;
         case 'B': sb_adds(out, "512"); break;
         case 'f': sb_printf(out, "%lx", st->mode); break;
         case 'a': sb_printf(out, "%o", st->mode); break;
         case 'A': sb_adds(out, st->modestr); break;
-        case 'F': sb_adds(out, st->is_dir ? "directory" : "regular file"); break;
+        case 'F':
+            sb_adds(out, st->is_link ? "symbolic link"
+                                     : (st->is_dir ? "directory" : "regular file"));
+            break;
         case 'i': sb_printf(out, "%llu", st->ino); break;
         case 'd': sb_printf(out, "%llu", st->dev); break;
         case 'D': sb_printf(out, "%llx", st->dev); break;
-        case 'h': sb_adds(out, "1"); break;
+        case 'h': sb_printf(out, "%lu", st->nlink); break;
         case 'u': sb_printf(out, "%lu", st->uid); break;
         case 'g': sb_printf(out, "%lu", st->gid); break;
         case 'U': sb_adds(out, st->owner); break;
@@ -2064,6 +2501,10 @@ static void stat_format(const char *fmt, const statinfo *st, strbuf *out) {
         case 'Y': sb_printf(out, "%lld", (long long)st->mtime); break;
         case 'X': sb_printf(out, "%lld", (long long)st->atime); break;
         case 'Z': sb_printf(out, "%lld", (long long)st->ctime); break;
+        case 'W': sb_printf(out, "%lld", (long long)st->ctime); break;
+        case 't': sb_adds(out, "0"); break;
+        case 'T': sb_adds(out, "0"); break;
+        case 'o': sb_adds(out, "4096"); break;
         case '%': sb_addc(out, '%'); break;
         default: sb_addc(out, '%'); sb_addc(out, *p); break;
         }
@@ -2081,8 +2522,9 @@ static void stat_show(const statinfo *st) {
     stat_time(st->ctime, &ct);
     outf("  File: %s\n", st->path);
     outf("  Size: %-12llu\tBlocks: %-8llu IO Block: 4096   %s\n", st->size, st->blocks,
-         st->is_dir ? "directory" : "regular file");
-    outf("Device: %lluh/%llud\tInode: %-10llu  Links: 1\n", st->dev, st->dev, st->ino);
+         st->is_link ? "symbolic link" : (st->is_dir ? "directory" : "regular file"));
+    outf("Device: %lluh/%llud\tInode: %-10llu  Links: %lu\n", st->dev, st->dev, st->ino,
+         st->nlink);
     outf("Access: (%04lo/%s)  Uid: (%5lu/%8s)   Gid: (%5lu/%8s)\n", st->mode, st->modestr,
          st->uid, st->owner, st->gid, st->gname);
     outf("Access: %s\nModify: %s\nChange: %s\n Birth: %s\n", sb_cstr(&at), sb_cstr(&mt),
@@ -2098,6 +2540,7 @@ static void stat_show(const statinfo *st) {
  */
 int applet_stat(int argc, char **argv) {
     const char *fmt = NULL;
+    int no_newline = 0, terse = 0, deref = 0;
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -2108,19 +2551,47 @@ int applet_stat(int argc, char **argv) {
         }
         if (strncmp(a, "--format=", 9) == 0) {
             fmt = a + 9;
+            no_newline = 0;
+            continue;
+        }
+        if (strcmp(a, "--format") == 0 && i + 1 < argc) {
+            fmt = argv[++i];
+            no_newline = 0;
+            continue;
+        }
+        if (strncmp(a, "--printf=", 9) == 0) {
+            fmt = a + 9;
+            no_newline = 1;
+            continue;
+        }
+        if (strcmp(a, "--printf") == 0 && i + 1 < argc) {
+            fmt = argv[++i];
+            no_newline = 1;
             continue;
         }
         if (strcmp(a, "-c") == 0 && i + 1 < argc) {
             fmt = argv[++i];
+            no_newline = 0;
+            continue;
+        }
+        if (strcmp(a, "-t") == 0 || strcmp(a, "--terse") == 0) {
+            terse = 1;
+            continue;
+        }
+        if (strcmp(a, "-L") == 0 || strcmp(a, "--dereference") == 0) {
+            deref = 1;
             continue;
         }
         if (strncmp(a, "-c", 2) == 0) {
             fmt = a + 2;
+            no_newline = 0;
             continue;
         }
         errf("stat: invalid option -- '%c'\n", a[1]);
         return 2;
     }
+    if (terse && !fmt)
+        fmt = "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o";
     if (i >= argc) {
         errf("stat: missing operand\n");
         return 1;
@@ -2128,7 +2599,7 @@ int applet_stat(int argc, char **argv) {
     int status = 0;
     for (; i < argc; i++) {
         statinfo st;
-        if (stat_fill(argv[i], &st) != 0) {
+        if (stat_fill(argv[i], &st, deref) != 0) {
             errf("stat: cannot stat '%s': No such file or directory\n", argv[i]);
             status = 1;
             continue;
@@ -2141,7 +2612,7 @@ int applet_stat(int argc, char **argv) {
         sb_init(&b);
         stat_format(fmt, &st, &b);
         out(sb_cstr(&b));
-        out("\n");
+        if (!no_newline) out("\n");
         sb_free(&b);
     }
     return status;
@@ -2366,11 +2837,11 @@ static char *resolve_final(const char *path) {
 }
 
 /* readlink — 读取链接目标。
- * 用法：readlink [-f] 路径
- * 要点：-f 做规范化并返回绝对路径。
+ * 用法：readlink [-fn] 路径
+ * 要点：-f 做规范化并返回绝对路径；-n 结尾不输出换行。
  */
 int applet_readlink(int argc, char **argv) {
-    int canonical = 0;
+    int canonical = 0, no_newline = 0;
     int i = 1;
     for (; i < argc; i++) {
         if (argv[i][0] != '-' || !argv[i][1]) break;
@@ -2380,6 +2851,7 @@ int applet_readlink(int argc, char **argv) {
         }
         for (const char *p = argv[i] + 1; *p; p++) {
             if (*p == 'f' || *p == 'e' || *p == 'm') canonical = 1;
+            else if (*p == 'n') no_newline = 1;
             else {
                 errf("readlink: invalid option -- '%c'\n", *p);
                 return 1;
@@ -2390,19 +2862,16 @@ int applet_readlink(int argc, char **argv) {
         errf("readlink: missing operand\n");
         return 1;
     }
-    int status = 0;
-    for (; i < argc; i++) {
-        char *r = canonical ? resolve_final(argv[i]) : readlink_raw(argv[i]);
-        if (!r) {
-            errf("readlink: %s: Invalid argument\n", argv[i]);
-            status = 1;
-            continue;
-        }
-        out(r);
-        out("\n");
-        xfree(r);
+    if (i + 1 < argc) {
+        errf("readlink: extra operand '%s'\n", argv[i + 1]);
+        return 1;
     }
-    return status;
+    char *r = canonical ? resolve_final(argv[i]) : readlink_raw(argv[i]);
+    if (!r) return 1; /* GNU readlink 对非链接静默返回 1 */
+    out(r);
+    if (!no_newline) out("\n");
+    xfree(r);
+    return 0;
 }
 
 /* target expressed relative to base, the way `realpath --relative-to` does it:
@@ -2451,8 +2920,79 @@ static char *path_relative_to(const char *base, const char *target) {
  * 用法：realpath 路径...
  * 要点：解析 . 与 ..，不要求末尾存在。
  */
+static char *realpath_missing(const char *path) {
+    char *cwd = NULL;
+    const char *src = path;
+    char prefix[4] = "/";
+    int has_drive = isalpha((unsigned char)path[0]) && path[1] == ':';
+    strvec segs;
+    sv_init(&segs);
+    if (path[0] == '/') {
+        src = path;
+        snprintf(prefix, sizeof(prefix), "/");
+    } else if (has_drive) {
+        prefix[0] = path[0];
+        prefix[1] = ':';
+        prefix[2] = 0;
+        src = path + 2;
+    } else {
+        cwd = ws_getcwd();
+        if (cwd && cwd[0] == '/') {
+            snprintf(prefix, sizeof(prefix), "/");
+            src = cwd;
+        } else if (cwd && isalpha((unsigned char)cwd[0]) && cwd[1] == ':') {
+            prefix[0] = cwd[0];
+            prefix[1] = ':';
+            prefix[2] = 0;
+        }
+    }
+    /* 先把 cwd（若相对路径）和用户路径依次压入规范化栈 */
+    const char *parts[2] = {NULL, NULL};
+    int np = 0;
+    if (cwd) parts[np++] = cwd;
+    parts[np++] = src;
+    for (int pi = 0; pi < np; pi++) {
+        const char *s = parts[pi];
+        if (!s) continue;
+        if (s == cwd) {
+            if (s[0] == '/') s++;
+            else if (isalpha((unsigned char)s[0]) && s[1] == ':') s += 2;
+        }
+        while (*s) {
+            while (*s == '/' || *s == '\\') s++;
+            const char *st = s;
+            while (*s && *s != '/' && *s != '\\') s++;
+            if (s == st) break;
+            size_t n = (size_t)(s - st);
+            if (n == 1 && st[0] == '.') continue;
+            if (n == 2 && st[0] == '.' && st[1] == '.') {
+                if (segs.count) {
+                    xfree(segs.items[segs.count - 1]);
+                    segs.count--;
+                }
+                continue;
+            }
+            sv_push_own(&segs, xstrndup(st, n));
+        }
+    }
+    strbuf outb;
+    sb_init(&outb);
+    sb_adds(&outb, prefix);
+    for (size_t k = 0; k < segs.count; k++) {
+        if (outb.len && outb.data[outb.len - 1] != '/') sb_addc(&outb, '/');
+        sb_adds(&outb, segs.items[k]);
+    }
+    if (outb.len == 0) sb_addc(&outb, '/');
+    char *r = xstrdup(sb_cstr(&outb));
+    sb_free(&outb);
+    sv_free(&segs);
+    xfree(cwd);
+    return r;
+}
+
 int applet_realpath(int argc, char **argv) {
     const char *relative_to = NULL;
+    int missing_ok = 0;
     int i = 1;
     for (; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0) {
@@ -2467,8 +3007,21 @@ int applet_realpath(int argc, char **argv) {
             relative_to = argv[++i];
             continue;
         }
-        if (strcmp(argv[i], "--logical") == 0 || strcmp(argv[i], "-L") == 0) continue;
-        if (argv[i][0] != '-') break;
+        if (strcmp(argv[i], "--canonicalize-missing") == 0 || strcmp(argv[i], "-m") == 0) {
+            missing_ok = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--logical") == 0 || strcmp(argv[i], "-L") == 0 ||
+            strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--canonicalize-existing") == 0 ||
+            strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0 ||
+            strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--strip") == 0)
+            continue;
+        if (argv[i][0] == '-' && argv[i][1]) {
+            for (const char *p = argv[i] + 1; *p; p++)
+                if (*p == 'm') missing_ok = 1;
+            continue;
+        }
+        break;
     }
     if (i >= argc) {
         errf("realpath: missing operand\n");
@@ -2484,7 +3037,7 @@ int applet_realpath(int argc, char **argv) {
     }
     int status = 0;
     for (; i < argc; i++) {
-        char *r = resolve_final(argv[i]);
+        char *r = missing_ok ? realpath_missing(argv[i]) : resolve_final(argv[i]);
         if (!r) {
             errf("realpath: %s: No such file or directory\n", argv[i]);
             status = 1;
@@ -2513,6 +3066,7 @@ int applet_realpath(int argc, char **argv) {
 int applet_basename(int argc, char **argv) {
     int i = 1;
     const char *suffix = NULL;
+    int multi_flag = 0;
     for (; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0) {
             i++;
@@ -2521,7 +3075,7 @@ int applet_basename(int argc, char **argv) {
         if (argv[i][0] == '-' && argv[i][1]) {
             if (argv[i][1] == 's' && argv[i][2]) suffix = argv[i] + 2;
             else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) suffix = argv[++i];
-            else if (argv[i][1] == 'a') continue;
+            if (strchr(argv[i] + 1, 'a')) multi_flag = 1;
             continue;
         }
         break;
@@ -2530,8 +3084,8 @@ int applet_basename(int argc, char **argv) {
         errf("basename: missing operand\n");
         return 1;
     }
-    /* -s 时每个操作数都算一个名字；没有 -s 时第二个操作数是后缀（GNU 语义） */
-    int multi = (suffix != NULL);
+    /* -a 或 -s 时每个操作数都算一个名字；否则第二个操作数是后缀（GNU 语义） */
+    int multi = (suffix != NULL) || multi_flag;
     const char *suf = suffix;
     if (!multi && i + 1 < argc) suf = argv[i + 1];
     int status = 0;
@@ -2632,7 +3186,7 @@ static unsigned long long du_walk(const char *path, int all, int human, int byte
                 continue;
             }
             char *sub = path_join(path, e.name);
-            if (e.is_dir && !e.is_link && (maxdepth <= 0 || depth + 1 < maxdepth))
+            if (e.is_dir && !e.is_link && (maxdepth < 0 || depth + 1 <= maxdepth))
                 total += du_walk(sub, all, human, bytes, depth + 1, maxdepth, print);
             else if (e.is_dir)
                 total += ws_file_size(sub);
@@ -2645,7 +3199,7 @@ static unsigned long long du_walk(const char *path, int all, int human, int byte
         }
         dir_close(&it);
     }
-    if (print && (maxdepth <= 0 || depth < maxdepth)) du_line(total, human, bytes, path);
+    if (print && (maxdepth < 0 || depth <= maxdepth)) du_line(total, human, bytes, path);
     return total;
 }
 
@@ -2655,7 +3209,7 @@ static unsigned long long du_walk(const char *path, int all, int human, int byte
  */
 int applet_du(int argc, char **argv) {
     int summary = 0, all = 0, human = 0, grand = 0, bytes = 0;
-    int maxdepth = 0;
+    int maxdepth = -1;
     int i = 1;
     for (; i < argc; i++) {
         if (argv[i][0] != '-' || !argv[i][1]) break;
@@ -2665,6 +3219,16 @@ int applet_du(int argc, char **argv) {
         }
         if (strncmp(argv[i], "--max-depth=", 12) == 0) {
             maxdepth = atoi(argv[i] + 12);
+            continue;
+        }
+        if (strncmp(argv[i], "-d", 2) == 0) {
+            const char *v = argv[i][2] ? argv[i] + 2 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!v) {
+                errf("du: option requires an argument -- 'd'\n");
+                return 1;
+            }
+            maxdepth = atoi(v);
+            if (maxdepth < 0) maxdepth = 0;
             continue;
         }
         for (const char *p = argv[i] + 1; *p; p++) {
@@ -2695,12 +3259,12 @@ int applet_du(int argc, char **argv) {
             DWORD attr = GetFileAttributesW(w);
             xfree(w);
             if (attr & FILE_ATTRIBUTE_DIRECTORY)
-                t = du_walk(argv[i], 0, human, bytes, 1, 0, 0);
+                t = du_walk(argv[i], 0, human, bytes, 0, -1, 0);
             else
                 t = ws_file_size(argv[i]);
             du_line(t, human, bytes, argv[i]);
         } else {
-            t = du_walk(argv[i], all, human, bytes, 1, maxdepth, 1);
+            t = du_walk(argv[i], all, human, bytes, 0, maxdepth, 1);
         }
         total += t;
     }
@@ -2714,14 +3278,19 @@ int applet_du(int argc, char **argv) {
  */
 
 int applet_df(int argc, char **argv) {
-    int human = 0;
+    int human = 0, show_type = 0, meg = 0;
     char want[26];
     memset(want, 0, sizeof(want));
     int operands = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (a[0] == '-' && a[1]) {
-            if (strchr(a, 'h')) human = 1;
+            for (const char *p = a + 1; *p; p++) {
+                if (*p == 'h') { human = 1; meg = 0; }
+                else if (*p == 'T') show_type = 1;
+                else if (*p == 'k') { human = 0; meg = 0; }
+                else if (*p == 'm') { human = 0; meg = 1; }
+            }
             continue;
         }
         int idx = -1;
@@ -2737,7 +3306,14 @@ int applet_df(int argc, char **argv) {
         if (idx >= 0 && idx < 26) want[idx] = 1;
         operands = 1;
     }
-    out("Filesystem      1K-blocks      Used Available Use% Mounted on\n");
+    if (show_type && meg)
+        out("Filesystem     Type 1M-blocks   Used Available Use% Mounted on\n");
+    else if (show_type)
+        out("Filesystem     Type 1K-blocks      Used Available Use% Mounted on\n");
+    else if (meg)
+        out("Filesystem     1M-blocks   Used Available Use% Mounted on\n");
+    else
+        out("Filesystem     1K-blocks      Used Available Use% Mounted on\n");
     for (char letter = 'A'; letter <= 'Z'; letter++) {
         /* 给了操作数就只报它所在的文件系统，GNU df 也是这个语义 */
         if (operands && !want[tolower((unsigned char)letter) - 'a']) continue;
@@ -2752,7 +3328,21 @@ int applet_df(int argc, char **argv) {
         /* used has to come from the free-for-everyone figure: `avail` is what
            this user may still write, so quota would inflate `used` */
         unsigned long long used = total > total_free ? total - total_free : 0;
+        if (meg) {
+            total /= 1024;
+            avail /= 1024;
+            used /= 1024;
+        }
         int pct = total ? (int)(used * 100 / total) : 0;
+        char fstype[32] = "unknown";
+        if (show_type) {
+            wchar_t wtype[32] = {0};
+            if (GetVolumeInformationW(root, NULL, 0, NULL, NULL, NULL, wtype, 32) && wtype[0]) {
+                char tmp[64];
+                int n = WideCharToMultiByte(CP_UTF8, 0, wtype, -1, tmp, (int)sizeof tmp, NULL, NULL);
+                if (n > 0) snprintf(fstype, sizeof fstype, "%s", tmp);
+            }
+        }
         if (human) {
             strbuf a, b, c;
             sb_init(&a);
@@ -2761,14 +3351,22 @@ int applet_df(int argc, char **argv) {
             human_size(total * 1024, &a);
             human_size(used * 1024, &b);
             human_size(avail * 1024, &c);
-            outf("/%c              %8s %9s %9s %3d%% /%c\n", (char)tolower(letter), sb_cstr(&a),
-                 sb_cstr(&b), sb_cstr(&c), pct, (char)tolower(letter));
+            if (show_type)
+                outf("/%c    %8s %8s %9s %9s %3d%% /%c\n", (char)tolower(letter), fstype,
+                     sb_cstr(&a), sb_cstr(&b), sb_cstr(&c), pct, (char)tolower(letter));
+            else
+                outf("/%c              %8s %9s %9s %3d%% /%c\n", (char)tolower(letter),
+                     sb_cstr(&a), sb_cstr(&b), sb_cstr(&c), pct, (char)tolower(letter));
             sb_free(&a);
             sb_free(&b);
             sb_free(&c);
         } else {
-            outf("/%c           %10llu %9llu %9llu %3d%% /%c\n", (char)tolower(letter), total, used,
-                 avail, pct, (char)tolower(letter));
+            if (show_type)
+                outf("/%c    %8s %10llu %9llu %9llu %3d%% /%c\n", (char)tolower(letter), fstype,
+                     total, used, avail, pct, (char)tolower(letter));
+            else
+                outf("/%c           %10llu %9llu %9llu %3d%% /%c\n", (char)tolower(letter), total,
+                     used, avail, pct, (char)tolower(letter));
         }
     }
     return 0;
@@ -2777,7 +3375,7 @@ int applet_df(int argc, char **argv) {
 /* ------------------------------------------------------------------ tree */
 
 static void tree_walk(const char *path, const char *prefix, int show_all, int dirs_only, int full,
-                      int maxdepth, int depth, unsigned *dirs, unsigned *files) {
+                      int show_size, int maxdepth, int depth, unsigned *dirs, unsigned *files) {
     if (maxdepth > 0 && depth >= maxdepth) return;
     wchar_t *wroot = path_to_win(path);
     DWORD root_attrs = wroot ? GetFileAttributesW(wroot) : INVALID_FILE_ATTRIBUTES;
@@ -2809,9 +3407,20 @@ static void tree_walk(const char *path, const char *prefix, int show_all, int di
     for (size_t i = 0; i < names.count; i++) {
         int last = (i + 1 == names.count);
         char *shown = full ? path_join(path, names.items[i]) : xstrdup(names.items[i]);
-        outf("%s%s%s\n", prefix, last ? "\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80 "   /* └── */
-                                      : "\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80 ", /* ├── */
-             shown);
+        if (show_size) {
+            char *ep = path_join(path, names.items[i]);
+            statinfo st;
+            unsigned long long sz = 0;
+            if (stat_fill(ep, &st, 1) == 0) sz = st.size;
+            xfree(ep);
+            outf("%s%s%s[%6llu]  %s\n", prefix, last ? "\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80 "
+                                                       : "\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80 ",
+                 "", sz, shown);
+        } else {
+            outf("%s%s%s\n", prefix, last ? "\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80 "   /* └── */
+                                          : "\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80 ", /* ├── */
+                 shown);
+        }
         xfree(shown);
         if (dirflags.items[i][0] == '1') {
             (*dirs)++;
@@ -2821,7 +3430,7 @@ static void tree_walk(const char *path, const char *prefix, int show_all, int di
             sb_adds(&np, last ? "    "
                               : "\xe2\x94\x82   "); /* │   */
             char *sub = path_join(path, names.items[i]);
-            tree_walk(sub, sb_cstr(&np), show_all, dirs_only, full, maxdepth, depth + 1, dirs, files);
+            tree_walk(sub, sb_cstr(&np), show_all, dirs_only, full, show_size, maxdepth, depth + 1, dirs, files);
             xfree(sub);
             sb_free(&np);
         } else {
@@ -2837,13 +3446,17 @@ static void tree_walk(const char *path, const char *prefix, int show_all, int di
  * 要点：跳过重解析点，深度与条目数有上限。
  */
 int applet_tree(int argc, char **argv) {
-    int show_all = 0, dirs_only = 0, full = 0, maxdepth = 0;
+    int show_all = 0, dirs_only = 0, full = 0, show_size = 0, maxdepth = 0, noreport = 0;
     int i = 1;
     for (; i < argc; i++) {
         if (argv[i][0] != '-' || !argv[i][1]) break;
         if (strcmp(argv[i], "--") == 0) {
             i++;
             break;
+        }
+        if (strcmp(argv[i], "--noreport") == 0) {
+            noreport = 1;
+            continue;
         }
         if (strcmp(argv[i], "-L") == 0 && i + 1 < argc) {
             maxdepth = atoi(argv[++i]);
@@ -2854,6 +3467,7 @@ int applet_tree(int argc, char **argv) {
             case 'a': show_all = 1; break;
             case 'd': dirs_only = 1; break;
             case 'f': full = 1; break;
+            case 's': show_size = 1; break;
             default:
                 errf("tree: invalid option -- '%c'\n", *p);
                 return 1;
@@ -2864,11 +3478,13 @@ int applet_tree(int argc, char **argv) {
     out(root);
     out("\n");
     unsigned dirs = 0, files = 0;
-    tree_walk(root, "", show_all, dirs_only, full, maxdepth, 0, &dirs, &files);
-    if (dirs_only) outf("\n%u director%s\n", dirs, dirs == 1 ? "y" : "ies");
-    else
-        outf("\n%u director%s, %u file%s\n", dirs, dirs == 1 ? "y" : "ies", files,
-             files == 1 ? "" : "s");
+    tree_walk(root, "", show_all, dirs_only, full, show_size, maxdepth, 0, &dirs, &files);
+    if (!noreport) {
+        if (dirs_only) outf("\n%u director%s\n", dirs, dirs == 1 ? "y" : "ies");
+        else
+            outf("\n%u director%s, %u file%s\n", dirs, dirs == 1 ? "y" : "ies", files,
+                 files == 1 ? "" : "s");
+    }
     return 0;
 }
 
@@ -3050,15 +3666,18 @@ static int truncate_size(const char *s, long long *out, int *rel) {
  */
 int applet_truncate(int argc, char **argv) {
     long long size = -1;
-    int rel = 0;
+    int rel = 0, have_size = 0;
+    const char *ref = NULL;
     int i = 1;
     for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
         if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
             i++;
             if (truncate_size(argv[i], &size, &rel) < 0) {
                 errf("truncate: invalid number: '%s'\n", argv[i]);
                 return 1;
             }
+            have_size = 1;
             continue;
         }
         if (strncmp(argv[i], "-s", 2) == 0 && argv[i][2]) {
@@ -3066,12 +3685,46 @@ int applet_truncate(int argc, char **argv) {
                 errf("truncate: invalid number: '%s'\n", argv[i] + 2);
                 return 1;
             }
+            have_size = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--reference") == 0 && i + 1 < argc) {
+            ref = argv[++i];
+            continue;
+        }
+        if (strncmp(argv[i], "--reference=", 12) == 0) {
+            ref = argv[i] + 12;
+            continue;
+        }
+        if (strncmp(argv[i], "-r", 2) == 0) {
+            const char *v = argv[i][2] ? argv[i] + 2 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!v) {
+                errf("truncate: option requires an argument -- 'r'\n");
+                return 1;
+            }
+            ref = v;
             continue;
         }
         if (argv[i][0] == '-') continue;
         break;
     }
-    if (size < 0 || i >= argc) {
+    if (ref) {
+        wchar_t *rw = path_to_win(ref);
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        BOOL ok = rw && GetFileAttributesExW(rw, GetFileExInfoStandard, &fad);
+        xfree(rw);
+        if (!ok) {
+            errf("truncate: failed to open '%s': No such file or directory\n", ref);
+            return 1;
+        }
+        ULARGE_INTEGER u;
+        u.LowPart = fad.nFileSizeLow;
+        u.HighPart = fad.nFileSizeHigh;
+        size = (long long)u.QuadPart;
+        rel = 0;
+        have_size = 1;
+    }
+    if (!have_size || i >= argc) {
         errf("truncate: missing operand\n");
         return 1;
     }

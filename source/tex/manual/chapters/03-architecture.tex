@@ -69,17 +69,19 @@
 \file{core/arith.c} & 求值 & 完整优先级的算术表达式、复合赋值、自增自减、\code{**}、\code{base\#digits}、三元 \\
 \file{core/funcs.c} & 函数 & 函数定义表、\code{local} 快照帧、\code{return} 与帧恢复 \\
 \file{core/exec.c} & 执行 & 内建与 applet 分派、外部进程、重定向落地、管道搭建、作业与回收 \\
-\file{core/builtins.c} & 内建 & 39 个内建的注册表与实现（\code{sudo} 与 \code{su} 另见 \file{sudo.c}） \\
-\file{core/registry.c} & 命令表 & 104 个 applet 的名称、入口、分类、摘要 \\
+\file{core/procsub.c} & 进程替换 & 每进程单实例命名管道、连接等待线程、Job Object 超时终止与作用域清理 \\
+\file{core/builtins.c} & 内建 & 48 个内建的注册表与实现（\code{sudo} 与 \code{su} 另见 \file{sudo.c}） \\
+\file{core/registry.c} & 命令表 & 107 个 applet 的名称、入口、分类、摘要 \\
 \file{core/helpers.c} & 小工具 & 行切分、按行读取、数值解析等共用片段 \\
 \file{core/regex.c} & 正则 & POSIX ERE 回溯引擎：分组、反向引用、字符类、区间量词 \\
 \file{core/ident.c} & 身份 & SID 到 uid/gid 的单项映射、\code{umask} 落地 \\
-\file{core/man.c} & 文档 & 143 条中文手册页；\code{help} 与 \code{man} 共用同一张表 \\
+\file{core/complete.c} & 补全 & 交互式 TAB 补全：命令/变量/路径候选、引号与空格 token 切分、最长公共前缀 \\
+\file{core/man.c} & 文档 & 156 条中文手册页；\code{help} 与 \code{man} 共用同一张表 \\
 \file{core/sudo.c} & 提权客户端 & 读密码并擦除、令牌缓存、构造请求 \\
 \file{core/elevate.c} & 管道客户端 & 连接守护进程、校验服务端身份、请求应答 \\
 \file{wire/wire.c} & 协议 & 帧编解码，客户端与守护进程共用一份实现 \\
 \file{daemon/winshelld.c} & 守护进程 & 管道服务、认证、会话、起子进程、审计、失败锁定 \\
-\file{applets/*.c} & 命令 & 10 个文件按领域分组：文件系统、文本、二进制、摘要、进程、杂项 \\
+\file{applets/*.c} & 命令 & 12 个文件按领域分组：文件系统、文本、二进制、摘要、进程、杂项、关于与娱乐 \\
 \bottomrule
 \end{longtable}
 
@@ -88,7 +90,7 @@
 以 \code{ls -l /tmp | wc -l} 为例，从回车到打印数字之间发生的事：
 
 \begin{enumerate}
-  \item \term{读取}。交互模式下用 \code{ReadConsoleW} 读一行宽字符（管道或重定向时改走 \code{ReadFile}），转成 UTF-8，交给词法器。
+  \item \term{读取}。交互模式下由行编辑器用 \code{ReadConsoleInputW} 原始按键模式读一行（关闭行缓冲、回显与已处理输入，退出时恢复），支持 TAB 补全、光标移动、退格与 \code{Ctrl+C}/\code{Ctrl+D}；拿不到控制台模式时退回 \code{ReadConsoleW}，输入被重定向时改走 \code{ReadFile}。行内容按 UTF-8 保存后交给词法器。
   \item \term{词法}。\file{lex.c} 把字节流切成词与运算符，处理引号配对与转义，把 \code{\$} 展开留成占位标记，避免“先展开后分词”的错误（例如变量值里的空格不应再被当成分隔符）。
   \item \term{语法}。\file{parse.c} 按优先级构造 \code{list → pipeline → command} 树；每个命令节点记住自己的重定向、参数、是否在子 shell 里。
   \item \term{展开}。\file{expand.c} 对每个命令执行参数展开（\code{\${x:-默认}} 等）、命令替换、算术求值、字段拆分、通配；通配无匹配时保留字面量，与 bash 默认一致。
@@ -115,6 +117,7 @@
 \code{list} & 以 \code{;}、\code{\&\&}、\code{||}、\code{\&} 连接的管道 & AST 拥有 \\
 \code{shell} & 一个 shell 实例：变量表、函数表、作业链、选项、\code{\$?} & 引用计数（ARC 根） \\
 \code{job} & 后台作业：进程句柄、PID、状态、指回 shell 的弱引用 & 父 shell 强持有 \\
+\code{procsub} & 进程替换节点：命名管道、克隆 shell、取消标志、路径、命令文本、工作线程与 Job Object 句柄 & shell 作用域链强持有，工作线程另持强引用；\code{scan} 报告 next/child/cancel/path/cmdtext 出边 \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -125,7 +128,7 @@ bash 里 \code{printf hi | read v} 之后 \code{\$v} 是空的，因为管道的
 
 \section{进程与作业模型}
 
-外部命令用 \code{CreateProcessW} 启动，命令行按 Windows 规则重新加引号（\file{exec.c} 里单独一段处理，避免参数里的空格被拆坏）。后台作业（\code{cmd \&}）把进程句柄与 PID 记进 \code{job}，\code{jobs} 列状态，\code{wait} 等待并回收，\code{fg}/\code{bg} 因为 Windows 没有进程组与终端控制而不做真正的挂起/恢复——\code{fg} 只做“等待并接管输出”，这一点在手册里明确写出，不假装支持。
+外部命令用 \code{CreateProcessW} 启动，命令行按 Windows 规则重新加引号（\file{exec.c} 里单独一段处理，避免参数里的空格被拆坏）。后台作业（\code{cmd \&}）仍然跑在同进程的工作线程里，但拥有真实的作业控制能力：每个后台作业创建一个 Windows 作业对象（Job Object），工作线程和管道分段线程通过 \code{job->threads} 登记独立句柄，后台线程执行 \code{CreateProcessW} 时先以挂起方式创建、加入该作业对象，再恢复运行。\code{kill -STOP}/\code{-TSTP} 先冻结作业对象中的整棵子进程树，再逐个 \code{SuspendThread} 工作线程与分段线程；\code{kill -CONT}、\code{bg} 与 \code{fg} 则反向解冻并恢复，\code{jobs} 如实显示 \code{Running}/\code{Stopped}/\code{Done}。终止类信号先取消并终止作业对象里的外部子进程，再唤醒所有线程协作退出，必要时才退回 \code{TerminateThread}。作业对象与管道线程句柄都由 \code{ws\_handle}（ARC）持有，作业销毁时自动关闭，不留下裸句柄泄漏。
 
 所有进程与管道句柄都通过 \file{handle.c} 的受管句柄持有：谁打开谁释放，异常路径上由 ARC 的析构钩子统一关闭，因此不存在“错误分支忘了 \code{CloseHandle}”这一类泄漏。
 

@@ -16,16 +16,27 @@
 
 /* ------------------------------------------------------------------ sort */
 
+#define SORT_MAX_KEYS 64
+
+/* 每个 -k 键各自保存起止字段与键级修饰符（n/r/f/M/V/h/b），多个 -k 按顺序组成
+   主键、次键……；全局选项（-n/-r/...）对所有键生效。 */
+typedef struct {
+    int start, end;
+    int has_mods; /* 显式写了键修饰符时覆盖全部全局排序选项，与 GNU 一致 */
+    int numeric, reverse, fold, human, month, version, ignore_blanks;
+} sortkey;
+
 typedef struct {
     char *line;
-    char *key;
-    double num;
+    char **keys;
+    double *nums;
     size_t idx; /* -s：相等的行保持输入顺序 */
 } sortrec;
 
 static int sort_numeric, sort_reverse, sort_fold, sort_human, sort_stable;
-static int sort_month, sort_version, sort_zero;
-static int sort_key_start, sort_key_end;
+static int sort_month, sort_version, sort_zero, sort_ignore_blanks;
+static sortkey sort_keys[SORT_MAX_KEYS];
+static int sort_nkeys;
 static char sort_sep;
 
 /* -h：带 K/M/G/T/P/E 单位的数值，与 sort -n 共用比较路径 */
@@ -59,11 +70,21 @@ static void split_nul(const char *data, size_t len, strvec *out) {
 
 /* field selection for -k, honouring -t; without -t a field is a run of
    non-blanks followed by blanks, like GNU sort's default */
-static char *sort_key_dup(const char *line) {
-    if (sort_key_start <= 1 && sort_key_end == 0) return xstrdup(line);
+static char *sort_key_dup_for(const char *line, const sortkey *k) {
+    int ignore = k->has_mods ? k->ignore_blanks : sort_ignore_blanks;
+    int start = k->start > 0 ? k->start : 1;
+    if (start <= 1 && k->end == 0) {
+        const char *s = line;
+        if (ignore && !sort_sep)
+            while (*s && isspace((unsigned char)*s)) s++;
+        return xstrdup(s);
+    }
     const char *p = line;
+    /* 默认空白分隔时，字段前的空白不属于字段，第一个字段从第一个非空白开始 */
+    if (!sort_sep)
+        while (*p && isspace((unsigned char)*p)) p++;
     int field = 1;
-    while (*p && field < sort_key_start) {
+    while (*p && field < start) {
         if (sort_sep) {
             while (*p && *p != sort_sep) p++;
             if (*p == sort_sep) {
@@ -78,11 +99,11 @@ static char *sort_key_dup(const char *line) {
     }
     const char *ks = p;
     const char *ke = line + strlen(line);
-    if (sort_key_end > 0) {
+    if (k->end > 0) {
         /* walk to the end field, then take everything up to its end; `-k2,2`
            means exactly field 2, not "the rest of the line" */
         int f = field;
-        while (*p && f < sort_key_end) {
+        while (*p && f < k->end) {
             if (sort_sep) {
                 while (*p && *p != sort_sep) p++;
                 if (*p == sort_sep) {
@@ -106,6 +127,8 @@ static char *sort_key_dup(const char *line) {
         ke = end;
     }
     if (ke < ks) ke = ks;
+    if (ignore && !sort_sep)
+        while (ks < ke && isspace((unsigned char)*ks)) ks++;
     return xstrndup(ks, (size_t)(ke - ks));
 }
 
@@ -149,23 +172,46 @@ static int version_cmp(const char *a, const char *b) {
     return 0;
 }
 
+static int sort_key_cmp_at(const sortrec *x, const sortrec *y, int ki) {
+    const sortkey *k = &sort_keys[ki];
+    const char *ka = x->keys[ki], *kb = y->keys[ki];
+    /* GNU：键上出现任意修饰符时，该键只用键自己的选项，不继承全局 -n/-r/...；
+       没有修饰符的键才继承全局选项。 */
+    int numeric = k->has_mods ? k->numeric : sort_numeric;
+    int human = k->has_mods ? k->human : sort_human;
+    int month = k->has_mods ? k->month : sort_month;
+    int version = k->has_mods ? k->version : sort_version;
+    int fold = k->has_mods ? k->fold : sort_fold;
+    int reverse = k->has_mods ? k->reverse : sort_reverse;
+    int r;
+    if (month) {
+        int mx = month_value(ka), my = month_value(kb);
+        r = (mx < my) ? -1 : (mx > my ? 1 : 0);
+    } else if (version) {
+        r = version_cmp(ka, kb);
+    } else if (numeric || human) {
+        double dx = x->nums[ki], dy = y->nums[ki];
+        r = (dx < dy) ? -1 : (dx > dy ? 1 : 0);
+    } else if (fold) {
+        r = ws_strcasecmp(ka, kb);
+    } else {
+        r = strcmp(ka, kb);
+    }
+    return reverse ? -r : r;
+}
+
+/* 比较全部键；全局 -r 已在每个继承全局选项的键上生效 */
+static int sort_keys_cmp(const sortrec *x, const sortrec *y) {
+    for (int ki = 0; ki < sort_nkeys; ki++) {
+        int r = sort_key_cmp_at(x, y, ki);
+        if (r) return r;
+    }
+    return 0;
+}
+
 static int rec_cmp(const void *a, const void *b) {
     const sortrec *x = (const sortrec *)a, *y = (const sortrec *)b;
-    int r;
-    if (sort_month) {
-        int mx = month_value(x->key), my = month_value(y->key);
-        r = (mx < my) ? -1 : (mx > my ? 1 : 0);
-    } else if (sort_version) {
-        r = version_cmp(x->key, y->key);
-    } else if (sort_numeric || sort_human) {
-        double dx = x->num, dy = y->num;
-        r = (dx < dy) ? -1 : (dx > dy ? 1 : 0);
-    } else if (sort_fold) {
-        r = ws_strcasecmp(x->key, y->key);
-    } else {
-        r = strcmp(x->key, y->key);
-    }
-    if (sort_reverse) r = -r;
+    int r = sort_keys_cmp(x, y);
     if (r == 0) {
         if (sort_stable) return x->idx < y->idx ? -1 : (x->idx > y->idx ? 1 : 0);
         /* last-resort tiebreak on the whole line, and -r reverses that too, which is
@@ -176,31 +222,44 @@ static int rec_cmp(const void *a, const void *b) {
     return r;
 }
 
-/* key modifiers: `-k2,2n` means "field 2, numeric". They are per key in GNU
- * sort, but with a single key the global switches say the same thing. */
-static void sort_key_mods(const char *p) {
+static void sort_key_mods(sortkey *k, const char *p) {
     for (; *p; p++) {
         switch (*p) {
-        case 'n': sort_numeric = 1; break;
-        case 'r': sort_reverse = 1; break;
-        case 'f': sort_fold = 1; break;
-        case 'M': sort_month = 1; break;
-        case 'V': sort_version = 1; break;
-        case 'h': sort_human = 1; break;
-        default: break; /* b, d, g, i are accepted and ignored */
+        case 'n': k->numeric = 1; k->has_mods = 1; break;
+        case 'g': k->numeric = 1; k->has_mods = 1; break;
+        case 'r': k->reverse = 1; k->has_mods = 1; break;
+        case 'f': k->fold = 1; k->has_mods = 1; break;
+        case 'M': k->month = 1; k->has_mods = 1; break;
+        case 'V': k->version = 1; k->has_mods = 1; break;
+        case 'h': k->human = 1; k->has_mods = 1; break;
+        case 'b': k->ignore_blanks = 1; k->has_mods = 1; break;
+        default: break; /* d, i are accepted and ignored */
         }
     }
 }
 
 static void sort_parse_key(const char *spec) {
-    sort_key_start = atoi(spec);
-    const char *comma = strchr(spec, ',');
-    sort_key_end = 0;
-    if (!comma) return;
-    sort_key_end = atoi(comma + 1);
-    const char *m = comma + 1;
-    while (*m == '.' || isdigit((unsigned char)*m)) m++;
-    sort_key_mods(m);
+    if (sort_nkeys >= SORT_MAX_KEYS) return;
+    sortkey *k = &sort_keys[sort_nkeys++];
+    memset(k, 0, sizeof(*k));
+    const char *p = spec;
+    k->start = atoi(p);
+    while (isdigit((unsigned char)*p)) p++;
+    if (*p == '.') {
+        p++;
+        while (isdigit((unsigned char)*p)) p++;
+    }
+    k->end = 0;
+    if (*p == ',') {
+        p++;
+        k->end = atoi(p);
+        while (isdigit((unsigned char)*p)) p++;
+        if (*p == '.') {
+            p++;
+            while (isdigit((unsigned char)*p)) p++;
+        }
+    }
+    sort_key_mods(k, p);
 }
 
 /* sort — 排序。
@@ -209,11 +268,13 @@ static void sort_parse_key(const char *spec) {
  */
 int applet_sort(int argc, char **argv) {
     sort_numeric = sort_reverse = sort_fold = sort_human = 0;
-    sort_key_start = sort_key_end = 0;
+    sort_nkeys = 0;
+    memset(sort_keys, 0, sizeof(sort_keys));
     sort_sep = 0;
     int unique = 0, check = 0, check_quiet = 0;
     sort_month = sort_version = sort_zero = 0;
     sort_stable = 0;
+    sort_ignore_blanks = 0;
     const char *outfile = NULL;
     int i = 1;
     for (; i < argc; i++) {
@@ -249,12 +310,13 @@ int applet_sort(int argc, char **argv) {
             case 'r': sort_reverse = 1; break;
             case 'u': unique = 1; break;
             case 'f': sort_fold = 1; break;
-            case 'b': break;
+            case 'b': sort_ignore_blanks = 1; break;
             case 'h': sort_human = 1; break;
             case 'M': sort_month = 1; break;
             case 'V': sort_version = 1; break;
             case 'z': sort_zero = 1; break;
             case 's': sort_stable = 1; break;
+            case 'm': sort_stable = 1; break; /* 归并排序；拼接后的稳定排序对有序输入等价 */
             case 'c': check = 1; break;
             case 'C': check = check_quiet = 1; break;
             default:
@@ -262,6 +324,11 @@ int applet_sort(int argc, char **argv) {
                 return 2;
             }
         }
+    }
+    if (sort_nkeys == 0) {
+        sort_keys[0].start = 1;
+        sort_keys[0].end = 0;
+        sort_nkeys = 1;
     }
     int first_operand = i;
     int status = 0;
@@ -305,10 +372,18 @@ int applet_sort(int argc, char **argv) {
     sortrec *recs = (sortrec *)xcalloc(n ? n : 1, sizeof(sortrec));
     for (size_t k = 0; k < n; k++) {
         recs[k].line = xstrdup(all.items[k]);
-        recs[k].key = sort_key_dup(all.items[k]);
-        recs[k].num = sort_human ? human_value(recs[k].key) : strtod(recs[k].key, NULL);
         recs[k].idx = k;
+        recs[k].keys = (char **)xcalloc((size_t)sort_nkeys, sizeof(char *));
+        recs[k].nums = (double *)xcalloc((size_t)sort_nkeys, sizeof(double));
+        for (int ki = 0; ki < sort_nkeys; ki++) {
+            recs[k].keys[ki] = sort_key_dup_for(all.items[k], &sort_keys[ki]);
+            int human = sort_keys[ki].has_mods ? sort_keys[ki].human : sort_human;
+            recs[k].nums[ki] = human ? human_value(recs[k].keys[ki])
+                                     : strtod(recs[k].keys[ki], NULL);
+        }
     }
+    /* GNU sort -u 会跳过 last-resort 比较，等价于对相等的键保持输入顺序 */
+    if (unique) sort_stable = 1;
     if (check) {
         const char *src = (first_operand < argc) ? argv[first_operand] : "-";
         for (size_t k = 1; k < n; k++) {
@@ -316,7 +391,9 @@ int applet_sort(int argc, char **argv) {
                 if (!check_quiet) errf("sort: %s:%zu: disorder: %s\n", src, k + 1, recs[k].line);
                 for (size_t q = 0; q < n; q++) {
                     xfree(recs[q].line);
-                    xfree(recs[q].key);
+                    for (int ki = 0; ki < sort_nkeys; ki++) xfree(recs[q].keys[ki]);
+                    xfree(recs[q].keys);
+                    xfree(recs[q].nums);
                 }
                 xfree(recs);
                 sv_free(&all);
@@ -325,7 +402,9 @@ int applet_sort(int argc, char **argv) {
         }
         for (size_t q = 0; q < n; q++) {
             xfree(recs[q].line);
-            xfree(recs[q].key);
+            for (int ki = 0; ki < sort_nkeys; ki++) xfree(recs[q].keys[ki]);
+            xfree(recs[q].keys);
+            xfree(recs[q].nums);
         }
         xfree(recs);
         sv_free(&all);
@@ -335,7 +414,7 @@ int applet_sort(int argc, char **argv) {
     strbuf outbuf;
     sb_init(&outbuf);
     for (size_t k = 0; k < n; k++) {
-        if (unique && k > 0 && strcmp(recs[k].key, recs[k - 1].key) == 0) continue;
+        if (unique && k > 0 && sort_keys_cmp(&recs[k], &recs[k - 1]) == 0) continue;
         sb_adds(&outbuf, recs[k].line);
         sb_addc(&outbuf, sort_zero ? '\0' : '\n');
     }
@@ -350,7 +429,9 @@ int applet_sort(int argc, char **argv) {
     sb_free(&outbuf);
     for (size_t k = 0; k < n; k++) {
         xfree(recs[k].line);
-        xfree(recs[k].key);
+        for (int ki = 0; ki < sort_nkeys; ki++) xfree(recs[k].keys[ki]);
+        xfree(recs[k].keys);
+        xfree(recs[k].nums);
     }
     xfree(recs);
     sv_free(&all);
@@ -375,8 +456,20 @@ static const char *uniq_key(const char *line, int skip_fields, int skip_chars) {
  * 用法：uniq [-c] [-d] [-u] [文件...]
  * 要点：只处理相邻重复，非全局去重。
  */
+static void uniq_split_delim(const char *data, size_t len, char delim, strvec *out) {
+    size_t start = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (data[i] == delim) {
+            sv_push_own(out, xstrndup(data + start, i - start));
+            start = i + 1;
+        }
+    }
+    if (start < len) sv_push_own(out, xstrndup(data + start, len - start));
+}
+
 int applet_uniq(int argc, char **argv) {
     int count = 0, only_dup = 0, only_uniq = 0, icase = 0;
+    int all_dup = 0, zero = 0;
     int skip_fields = 0, skip_chars = 0, width = 0;
     int i = 1;
     int status = 0;
@@ -413,8 +506,10 @@ int applet_uniq(int argc, char **argv) {
             switch (*p) {
             case 'c': count = 1; break;
             case 'd': only_dup = 1; break;
+            case 'D': all_dup = 1; break;
             case 'u': only_uniq = 1; break;
             case 'i': icase = 1; break;
+            case 'z': zero = 1; break;
             default:
                 errf("uniq: invalid option -- '%c'\n", *p);
                 return 1;
@@ -439,7 +534,9 @@ int applet_uniq(int argc, char **argv) {
     if (h != ws_io->in) fs_close(h);
     strvec lines;
     sv_init(&lines);
-    split_lines(sb.data ? sb.data : "", sb.len, &lines);
+    if (zero) uniq_split_delim(sb.data ? sb.data : "", sb.len, '\0', &lines);
+    else split_lines(sb.data ? sb.data : "", sb.len, &lines);
+    char eol = zero ? '\0' : '\n';
     strbuf out;
     sb_init(&out);
     size_t k = 0;
@@ -462,11 +559,21 @@ int applet_uniq(int argc, char **argv) {
         int show = 1;
         if (only_dup && run < 2) show = 0;
         if (only_uniq && run > 1) show = 0;
-        if (show) {
-            if (count) sb_printf(&out, "%7zu %s\n", run, base);
-            else {
+        if (all_dup) {
+            if (run >= 2 && !only_uniq) {
+                for (size_t t = 0; t < run; t++) {
+                    sb_adds(&out, lines.items[k + t]);
+                    sb_addc(&out, eol);
+                }
+            }
+        } else if (show) {
+            if (count) {
+                sb_printf(&out, "%7zu ", run);
                 sb_adds(&out, base);
-                sb_addc(&out, '\n');
+                sb_addc(&out, eol);
+            } else {
+                sb_adds(&out, base);
+                sb_addc(&out, eol);
             }
         }
         k += run;
@@ -535,12 +642,26 @@ int applet_cut(int argc, char **argv) {
     int i = 1;
     for (; i < argc; i++) {
         if (argv[i][0] != '-' || !argv[i][1]) break;
-        if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
-            delim = argv[++i][0];
+        if (strcmp(argv[i], "-d") == 0) {
+            if (i + 1 >= argc) {
+                errf("cut: option requires an argument -- 'd'\n");
+                return 1;
+            }
+            const char *v = argv[++i];
+            if (strlen(v) != 1) {
+                errf("cut: the delimiter must be a single character\n");
+                return 1;
+            }
+            delim = v[0];
             continue;
         }
-        if (strncmp(argv[i], "-d", 2) == 0 && argv[i][2]) {
-            delim = argv[i][2];
+        if (strncmp(argv[i], "-d", 2) == 0) {
+            const char *v = argv[i] + 2;
+            if (strlen(v) != 1) {
+                errf("cut: the delimiter must be a single character\n");
+                return 1;
+            }
+            delim = v[0];
             continue;
         }
         if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
@@ -769,7 +890,7 @@ static void tr_expand(const char *s, int *out, int *n, int max) {
  * 要点：按字节处理，支持区间与字符类。
  */
 int applet_tr(int argc, char **argv) {
-    int del = 0, squeeze = 0, complement = 0;
+    int del = 0, squeeze = 0, complement = 0, truncate_set = 0;
     int i = 1;
     for (; i < argc; i++) {
         if (argv[i][0] != '-' || !argv[i][1]) break;
@@ -777,6 +898,7 @@ int applet_tr(int argc, char **argv) {
             switch (*p) {
             case 'd': del = 1; break;
             case 's': squeeze = 1; break;
+            case 't': truncate_set = 1; break;
             case 'c':
             case 'C': complement = 1; break;
             default:
@@ -789,12 +911,18 @@ int applet_tr(int argc, char **argv) {
         errf("tr: missing operand\n");
         return 1;
     }
-    /* GNU tr 从不读文件参数：多余的参数一律报错 */
+    /* GNU tr 从不读文件参数：多余的参数一律报错。删+压时允许第二个空集合。 */
     int nops = argc - i;
-    if (del) {
+    if (del && !squeeze) {
         if (nops > 1) {
             errf("tr: extra operand '%s'\n", argv[i + 1]);
             errf("Only one string may be given when deleting without squeezing repeats.\n");
+            errf("Try 'tr --help' for more information.\n");
+            return 1;
+        }
+    } else if (del && squeeze) {
+        if (nops > 2) {
+            errf("tr: extra operand '%s'\n", argv[i + 2]);
             errf("Try 'tr --help' for more information.\n");
             return 1;
         }
@@ -814,6 +942,8 @@ int applet_tr(int argc, char **argv) {
     int n1 = 0, n2 = 0;
     tr_expand(argv[i], set1, &n1, 512);
     if (i + 1 < argc) tr_expand(argv[i + 1], set2, &n2, 512);
+    /* -t：把 SET1 截断到与 SET2 等长，后面的字符不参与映射 */
+    if (truncate_set && !del && n2 > 0 && n1 > n2) n1 = n2;
     int map[256];
     unsigned char in1[256];
     for (int k = 0; k < 256; k++) map[k] = k;
@@ -901,50 +1031,57 @@ int applet_tac(int argc, char **argv) {
             }
         }
     }
-    const char *path = (i < argc) ? argv[i] : "-";
-    HANDLE h;
-    if (fs_open_read(path, &h) < 0) {
-        errf("tac: %s: %s\n", path, ws_strerror());
-        return 1;
-    }
-    strbuf sb;
-    sb_init(&sb);
-    fs_read_all(h, &sb);
-    if (h != ws_io->in) fs_close(h);
-    const char *data = sb.data ? sb.data : "";
-    size_t len = sb.len, sl = strlen(sep);
-    if (!sl) { /* 空分隔符等于不分隔 */
-        io_write(ws_io, 0, data, len);
+    int status = 0;
+    do {
+        const char *path = (i < argc) ? argv[i] : "-";
+        HANDLE h;
+        if (fs_open_read(path, &h) < 0) {
+            errf("tac: %s: %s\n", path, ws_strerror());
+            status = 1;
+            i++;
+            continue;
+        }
+        strbuf sb;
+        sb_init(&sb);
+        fs_read_all(h, &sb);
+        if (h != ws_io->in) fs_close(h);
+        const char *data = sb.data ? sb.data : "";
+        size_t len = sb.len, sl = strlen(sep);
+        if (!sl) { /* 空分隔符等于不分隔 */
+            io_write(ws_io, 0, data, len);
+            sb_free(&sb);
+            i++;
+            continue;
+        }
+        size_t *offs = (size_t *)xmalloc(sizeof(size_t) * (len / sl + 1));
+        size_t noff = 0;
+        for (size_t k = 0; k + sl <= len;) {
+            if (memcmp(data + k, sep, sl) == 0) {
+                offs[noff++] = k;
+                k += sl;
+            } else {
+                k++;
+            }
+        }
+        size_t nrec = noff + 1;
+        for (size_t r = nrec; r > 0; r--) {
+            size_t k = r - 1;
+            size_t start, end;
+            if (before) {
+                start = k ? offs[k - 1] : 0;
+                end = (k < noff) ? offs[k] : len;
+            } else {
+                start = k ? offs[k - 1] + sl : 0;
+                end = (k < noff) ? offs[k] + sl : len;
+            }
+            if (end < start) end = start;
+            io_write(ws_io, 0, data + start, end - start);
+        }
+        xfree(offs);
         sb_free(&sb);
-        return 0;
-    }
-    size_t *offs = (size_t *)xmalloc(sizeof(size_t) * (len / sl + 1));
-    size_t noff = 0;
-    for (size_t k = 0; k + sl <= len;) {
-        if (memcmp(data + k, sep, sl) == 0) {
-            offs[noff++] = k;
-            k += sl;
-        } else {
-            k++;
-        }
-    }
-    size_t nrec = noff + 1;
-    for (size_t r = nrec; r > 0; r--) {
-        size_t k = r - 1;
-        size_t start, end;
-        if (before) {
-            start = k ? offs[k - 1] : 0;
-            end = (k < noff) ? offs[k] : len;
-        } else {
-            start = k ? offs[k - 1] + sl : 0;
-            end = (k < noff) ? offs[k] + sl : len;
-        }
-        if (end < start) end = start;
-        io_write(ws_io, 0, data + start, end - start);
-    }
-    xfree(offs);
-    sb_free(&sb);
-    return 0;
+        i++;
+    } while (i < argc);
+    return status;
 }
 
 /* rev — 反转每行字符。
@@ -990,8 +1127,9 @@ static const char *nl_value(int argc, char **argv, int *i, const char *a) {
  * 要点：默认只给非空行编号。
  */
 int applet_nl(int argc, char **argv) {
-    int number_all = 0;
+    int number_style = 't'; /* -b a 全部行；t 只非空行；n 不编号 */
     int start = 1, increment = 1, width = 6;
+    char numfmt = 'r';
     const char *sep = "\t";
     int i = 1;
     for (; i < argc; i++) {
@@ -1005,7 +1143,7 @@ int applet_nl(int argc, char **argv) {
         switch (a[1]) {
         case 'b':
             v = nl_value(argc, argv, &i, a);
-            if (v) number_all = (strcmp(v, "a") == 0);
+            if (v && (v[0] == 'a' || v[0] == 't' || v[0] == 'n')) number_style = v[0];
             break;
         case 'v':
             v = nl_value(argc, argv, &i, a);
@@ -1022,6 +1160,14 @@ int applet_nl(int argc, char **argv) {
         case 's':
             v = nl_value(argc, argv, &i, a);
             if (v) sep = v;
+            break;
+        case 'n':
+            v = nl_value(argc, argv, &i, a);
+            if (v) {
+                if (strcmp(v, "ln") == 0) numfmt = 'l';
+                else if (strcmp(v, "rz") == 0) numfmt = 'z';
+                else numfmt = 'r';
+            }
             break;
         default:
             break;
@@ -1043,12 +1189,14 @@ int applet_nl(int argc, char **argv) {
     int num = start;
     for (size_t k = 0; k < lines.count; k++) {
         int blank = lines.items[k][0] == 0;
-        if (!blank || number_all) {
-            outf("%*d%s%s\n", width, num, sep, lines.items[k]);
+        if (number_style == 'a' || (number_style == 't' && !blank)) {
+            if (numfmt == 'l') outf("%-*d%s%s\n", width, num, sep, lines.items[k]);
+            else if (numfmt == 'z') outf("%0*d%s%s\n", width, num, sep, lines.items[k]);
+            else outf("%*d%s%s\n", width, num, sep, lines.items[k]);
             num += increment;
         } else {
-            /* GNU 不给空行编号时也不打分隔符：宽度个空格再多一个空格 */
-            outf("%*s \n", width, "", lines.items[k]);
+            /* GNU 不给空行编号时也不打分隔符：宽度个空格再多一个空格，再输出原文 */
+            outf("%*s %s\n", width, "", lines.items[k]);
         }
     }
     sv_free(&lines);
@@ -1061,24 +1209,44 @@ int applet_nl(int argc, char **argv) {
  * 要点：按宽度折行且不拆开 UTF-8 码点。
  */
 
+static int fold_cols(const char *s, size_t n, int bytes_mode) {
+    int col = 0;
+    for (size_t k = 0; k < n; k++) {
+        unsigned char c = (unsigned char)s[k];
+        if (bytes_mode || (c != '\t' && c != '\b' && c != '\r')) col++;
+        else if (c == '\t') col += 8 - (col % 8);
+        else if (c == '\b') { if (col > 0) col--; }
+        else col = 0;
+    }
+    return col;
+}
+
 int applet_fold(int argc, char **argv) {
-    int width = 80, break_spaces = 0;
+    int width = 80, break_spaces = 0, bytes_mode = 0;
     int i = 1;
     for (; i < argc; i++) {
-        if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) {
-            width = atoi(argv[++i]);
-            continue;
+        const char *a = argv[i];
+        if (strcmp(a, "--") == 0) {
+            i++;
+            break;
         }
-        if (strncmp(argv[i], "-w", 2) == 0 && argv[i][2]) {
-            width = atoi(argv[i] + 2);
-            continue;
+        if (a[0] != '-' || !a[1]) break;
+        for (const char *p = a + 1; *p; p++) {
+            if (*p == 's') break_spaces = 1;
+            else if (*p == 'b') bytes_mode = 1;
+            else if (*p == 'w') {
+                const char *v = p[1] ? p + 1 : (i + 1 < argc ? argv[++i] : NULL);
+                if (!v) {
+                    errf("fold: option requires an argument -- 'w'\n");
+                    return 1;
+                }
+                width = atoi(v);
+                break;
+            } else {
+                errf("fold: invalid option -- '%c'\n", *p);
+                return 1;
+            }
         }
-        if (strcmp(argv[i], "-s") == 0) {
-            break_spaces = 1;
-            continue;
-        }
-        if (argv[i][0] == '-' && argv[i][1]) continue;
-        break;
     }
     const char *path = (i < argc) ? argv[i] : "-";
     HANDLE h;
@@ -1103,9 +1271,13 @@ int applet_fold(int argc, char **argv) {
             last_space = -1;
             continue;
         }
-        /* a line may be exactly `width` columns long: the break happens only
-           when the next character would not fit */
-        while (width > 0 && col >= width) {
+        int add;
+        if (bytes_mode || (c != '\t' && c != '\b' && c != '\r')) add = 1;
+        else if (c == '\t') add = 8 - (col % 8);
+        else if (c == '\b') add = col > 0 ? -1 : 0;
+        else add = -col;
+        /* A character that would push the line past `width` starts a new one. */
+        if (width > 0 && line.len > 0 && col + add > width) {
             if (break_spaces && last_space > 0) {
                 io_write(ws_io, 0, line.data, (size_t)last_space);
                 out("\n");
@@ -1113,10 +1285,10 @@ int applet_fold(int argc, char **argv) {
                 memmove(line.data, line.data + last_space, rest);
                 line.len = rest;
                 line.data[rest] = 0;
-                col = (int)rest;
+                col = fold_cols(line.data, rest, bytes_mode);
                 last_space = -1;
-                for (int t = 0; t < col; t++)
-                    if (line.data[t] == ' ' || line.data[t] == '\t') last_space = t + 1;
+                for (size_t t = 0; t < rest; t++)
+                    if (line.data[t] == ' ' || line.data[t] == '\t') last_space = (int)t + 1;
             } else {
                 io_write(ws_io, 0, line.data, line.len);
                 out("\n");
@@ -1124,13 +1296,18 @@ int applet_fold(int argc, char **argv) {
                 col = 0;
                 last_space = -1;
             }
+            if (bytes_mode || (c != '\t' && c != '\b' && c != '\r')) add = 1;
+            else if (c == '\t') add = 8;
+            else if (c == '\b') add = 0;
+            else add = 0;
         }
         sb_addc(&line, c);
-        col++;
+        col += add;
+        if (col < 0) col = 0;
         if (c == ' ' || c == '\t') last_space = (int)line.len;
     }
     if (line.len) {
-        io_write(ws_io, 0, line.data, line.len);
+        io_write(ws_io, 0, line.data ? line.data : "", line.len);
         out("\n");
     }
     sb_free(&line);
@@ -1301,13 +1478,98 @@ int applet_strings(int argc, char **argv) {
     return 0;
 }
 
-/* expand — 制表符转空格。
- * 用法：expand [-t 宽度] [文件...]
- * 要点：默认 8 列。
- */
+/* ------------------------------------------------------ tab stop helpers */
 
+/* GNU expand/unexpand 的 -t 既接受单个周期（-t 4 每 4 列停一次），也接受
+   逗号分隔的显式制表位列表（-t 4,8）；列表按严格递增校验，超过最后一个
+   显式制表位后不再有制表位（expand 退化为补一个空格，unexpand 只补空格）。 */
+typedef struct {
+    int *stops;
+    int n;
+    int single; /* 单个周期值；列表模式为 0 */
+} tabstops;
+
+static int tabstops_parse(const char *spec, tabstops *ts) {
+    ts->stops = NULL;
+    ts->n = 0;
+    ts->single = 0;
+    if (!spec || !*spec) return -1;
+    const char *p = spec;
+    int cap = 0;
+    while (*p) {
+        char *end = NULL;
+        errno = 0;
+        long v = strtol(p, &end, 10);
+        if (end == p || errno == ERANGE || v <= 0 || v > 1000000) goto bad;
+        if (ts->n > 0 && v <= ts->stops[ts->n - 1]) goto bad;
+        if (ts->n == cap) {
+            cap = cap ? cap * 2 : 4;
+            ts->stops = (int *)xrealloc(ts->stops, (size_t)cap * sizeof(int));
+        }
+        ts->stops[ts->n++] = (int)v;
+        p = end;
+        if (*p == ',') {
+            p++;
+            if (!*p) goto bad;
+            continue;
+        }
+        if (*p) goto bad;
+    }
+    if (ts->n == 1) {
+        ts->single = ts->stops[0];
+        xfree(ts->stops);
+        ts->stops = NULL;
+        ts->n = 0;
+    }
+    return 0;
+bad:
+    if (ts->stops) xfree(ts->stops);
+    ts->stops = NULL;
+    ts->n = 0;
+    ts->single = 0;
+    return -1;
+}
+
+static void tabstops_free(tabstops *ts) {
+    if (ts->stops) xfree(ts->stops);
+    ts->stops = NULL;
+    ts->n = 0;
+    ts->single = 0;
+}
+
+/* col 之后的下一个制表位列；没有（超过显式列表末尾）返回 -1 */
+static int tabstops_next(const tabstops *ts, int col) {
+    if (ts->single > 0) return (col / ts->single + 1) * ts->single;
+    for (int i = 0; i < ts->n; i++)
+        if (ts->stops[i] > col) return ts->stops[i];
+    return -1;
+}
+
+/* 把 [start,end) 区间的空白规范编码为制表符 + 空格 */
+static void tabstops_emit_run(strbuf *outb, const tabstops *ts, int start, int end) {
+    int col = start;
+    while (col < end) {
+        int nxt = tabstops_next(ts, col);
+        if (nxt > col && nxt <= end) {
+            sb_addc(outb, '\t');
+            col = nxt;
+        } else {
+            break;
+        }
+    }
+    while (col < end) {
+        sb_addc(outb, ' ');
+        col++;
+    }
+}
+
+/* expand — 制表符转空格。
+ * 用法：expand [-i] [-t 制表位列表] [文件...]
+ * 要点：默认每 8 列一个制表位；支持逗号分隔的显式制表位。
+ */
 int applet_expand(int argc, char **argv) {
-    int tabs = 8, initial = 0;
+    tabstops ts = {NULL, 0, 8};
+    int initial = 0;
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -1316,9 +1578,30 @@ int applet_expand(int argc, char **argv) {
             i++;
             break;
         }
+        if (strcmp(a, "--tabs") == 0 || strncmp(a, "--tabs=", 7) == 0) {
+            const char *v = a[6] == '=' ? a + 7 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!v) {
+                errf("expand: option '--tabs' requires an argument\n");
+                tabstops_free(&ts);
+                return 1;
+            }
+            if (tabstops_parse(v, &ts) != 0) {
+                errf("expand: invalid tab size: '%s'\n", v);
+                return 1;
+            }
+            continue;
+        }
         if (a[1] == 't') {
             const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
-            if (v) tabs = atoi(v);
+            if (!v) {
+                errf("expand: option requires an argument -- 't'\n");
+                tabstops_free(&ts);
+                return 1;
+            }
+            if (tabstops_parse(v, &ts) != 0) {
+                errf("expand: invalid tab size: '%s'\n", v);
+                return 1;
+            }
             continue;
         }
         if (a[1] == 'i' && !a[2]) {
@@ -1327,49 +1610,60 @@ int applet_expand(int argc, char **argv) {
         }
         break;
     }
-    const char *path = (i < argc) ? argv[i] : "-";
-    HANDLE h;
-    if (fs_open_read(path, &h) < 0) {
-        errf("expand: %s: %s\n", path, ws_strerror());
-        return 1;
-    }
-    strbuf sb;
-    sb_init(&sb);
-    fs_read_all(h, &sb);
-    if (h != ws_io->in) fs_close(h);
+    int status = 0;
     int col = 0;
     int lead = 1; /* 本行到此为止只有空白：-i 只展开这一段里的制表符 */
     strbuf outb;
     sb_init(&outb);
-    for (size_t k = 0; k < sb.len; k++) {
-        char c = sb.data[k];
-        if (c == '\t' && (!initial || lead)) {
-            int spaces = tabs - (col % tabs);
-            for (int s = 0; s < spaces; s++) sb_addc(&outb, ' ');
-            col += spaces;
-        } else {
-            sb_addc(&outb, c);
-            if (c == '\n') {
-                col = 0;
-                lead = 1;
+    int nfiles = argc - i;
+    int first = nfiles ? i : 0;
+    int last = nfiles ? argc : 1;
+    for (int fi = first; fi < last; fi++) {
+        const char *path = nfiles ? argv[fi] : "-";
+        HANDLE h;
+        if (fs_open_read(path, &h) < 0) {
+            errf("expand: %s: %s\n", path, ws_strerror());
+            status = 1;
+            continue;
+        }
+        strbuf sb;
+        sb_init(&sb);
+        fs_read_all(h, &sb);
+        if (h != ws_io->in) fs_close(h);
+        for (size_t k = 0; k < sb.len; k++) {
+            char c = sb.data[k];
+            if (c == '\t' && (!initial || lead)) {
+                int nxt = tabstops_next(&ts, col);
+                int spaces = (nxt > col) ? (nxt - col) : 1;
+                for (int s = 0; s < spaces; s++) sb_addc(&outb, ' ');
+                col += spaces;
             } else {
-                col++;
-                if (c != ' ' && c != '\t') lead = 0;
+                sb_addc(&outb, c);
+                if (c == '\n') {
+                    col = 0;
+                    lead = 1;
+                } else {
+                    col++;
+                    if (c != ' ' && c != '\t') lead = 0;
+                }
             }
         }
+        sb_free(&sb);
     }
     io_write(ws_io, 0, outb.data ? outb.data : "", outb.len);
     sb_free(&outb);
-    sb_free(&sb);
-    return 0;
+    tabstops_free(&ts);
+    return status;
 }
 
 /* unexpand — 空格转制表符。
- * 用法：unexpand [-a] [-t 宽度] [文件...]
- * 要点：默认只转换行首空白。
+ * 用法：unexpand [-a] [-t 制表位列表] [--first-only] [文件...]
+ * 要点：默认只转换行首空白；空白段（空格和已有制表符混合）按列范围整体
+ * 规范化成制表符加剩余空格。
  */
 int applet_unexpand(int argc, char **argv) {
-    int tabs = 8, all = 0, first_only = 0;
+    tabstops ts = {NULL, 0, 8};
+    int all = 0, first_only = 0;
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -1377,14 +1671,22 @@ int applet_unexpand(int argc, char **argv) {
             first_only = 1;
             continue;
         }
-        if (strncmp(a, "-t", 2) == 0) {
-            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
+        if (strcmp(a, "--all") == 0) {
+            all = 1;
+            continue;
+        }
+        if (strcmp(a, "--tabs") == 0 || strncmp(a, "--tabs=", 7) == 0 || strncmp(a, "-t", 2) == 0) {
+            const char *v;
+            if (a[0] == '-' && a[1] == '-')
+                v = a[6] == '=' ? a + 7 : (i + 1 < argc ? argv[++i] : NULL);
+            else
+                v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
             if (!v) {
                 errf("unexpand: option requires an argument -- 't'\n");
+                tabstops_free(&ts);
                 return 1;
             }
-            tabs = atoi(v);
-            if (tabs <= 0) {
+            if (tabstops_parse(v, &ts) != 0) {
                 errf("unexpand: invalid tab size: '%s'\n", v);
                 return 1;
             }
@@ -1398,59 +1700,77 @@ int applet_unexpand(int argc, char **argv) {
         }
         if (a[0] == '-' && a[1]) {
             errf("unexpand: invalid option -- '%s'\n", a + 1);
+            tabstops_free(&ts);
             return 1;
         }
         break;
     }
     if (first_only) all = 0;
-    const char *path = (i < argc) ? argv[i] : "-";
-    HANDLE h;
-    if (fs_open_read(path, &h) < 0) {
-        errf("unexpand: %s: %s\n", path, ws_strerror());
-        return 1;
-    }
-    strbuf sb;
-    sb_init(&sb);
-    fs_read_all(h, &sb);
-    if (h != ws_io->in) fs_close(h);
+    int status = 0;
     strbuf outb;
     sb_init(&outb);
-    int col = 0, spaces = 0;
+    int col = 0, in_run = 0, run_start = 0;
     int line_start = 1; /* leading blanks are converted even without -a */
-    for (size_t k = 0; k < sb.len; k++) {
-        char c = sb.data[k];
-        if (c == ' ' && (all || line_start)) {
-            spaces++;
-            col++;
+    int nfiles = argc - i;
+    int first = nfiles ? i : 0;
+    int last = nfiles ? argc : 1;
+    for (int fi = first; fi < last; fi++) {
+        const char *path = nfiles ? argv[fi] : "-";
+        HANDLE h;
+        if (fs_open_read(path, &h) < 0) {
+            errf("unexpand: %s: %s\n", path, ws_strerror());
+            status = 1;
             continue;
         }
-        while (spaces > 0 && tabs > 0) {
-            int base = col - spaces;
-            int next_tab = (base / tabs + 1) * tabs;
-            int need = next_tab - base;
-            if (need > 0 && need <= spaces) {
-                sb_addc(&outb, '\t');
-                spaces -= need;
+        strbuf sb;
+        sb_init(&sb);
+        fs_read_all(h, &sb);
+        if (h != ws_io->in) fs_close(h);
+        for (size_t k = 0; k < sb.len; k++) {
+            char c = sb.data[k];
+            if ((c == ' ' || c == '\t') && (all || line_start)) {
+                if (!in_run) {
+                    in_run = 1;
+                    run_start = col;
+                }
+                if (c == ' ') {
+                    col++;
+                } else {
+                    int nxt = tabstops_next(&ts, col);
+                    col = (nxt > col) ? nxt : col + 1;
+                }
+                continue;
+            }
+            if (in_run) {
+                tabstops_emit_run(&outb, &ts, run_start, col);
+                in_run = 0;
+            }
+            if (c == '\n') {
+                sb_addc(&outb, '\n');
+                col = 0;
+                line_start = 1;
+            } else if (c == ' ' || c == '\t') {
+                /* 不可转换区域的空白原样保留，但仍要推进列号 */
+                sb_addc(&outb, c);
+                if (c == '\t') {
+                    int nxt = tabstops_next(&ts, col);
+                    col = (nxt > col) ? nxt : col + 1;
+                } else {
+                    col++;
+                }
             } else {
-                break;
+                sb_addc(&outb, c);
+                col++;
+                line_start = 0;
             }
         }
-        for (int s = 0; s < spaces; s++) sb_addc(&outb, ' ');
-        spaces = 0;
-        sb_addc(&outb, c);
-        if (c == '\n') {
-            col = 0;
-            line_start = 1;
-        } else {
-            col = (c == '\t' && tabs > 0) ? (col / tabs + 1) * tabs : col + 1;
-            line_start = 0;
-        }
+        sb_free(&sb);
     }
-    for (int s = 0; s < spaces; s++) sb_addc(&outb, ' ');
+    if (in_run) tabstops_emit_run(&outb, &ts, run_start, col);
     io_write(ws_io, 0, outb.data ? outb.data : "", outb.len);
     sb_free(&outb);
-    sb_free(&sb);
-    return 0;
+    tabstops_free(&ts);
+    return status;
 }
 
 /* ------------------------------------------------- dos2unix / unix2dos */

@@ -16,30 +16,33 @@
 \subsection{语义上不可达}
 
 \begin{itemize}
-  \item \textbf{信号}：Windows 没有 POSIX 信号，\code{trap} 与“可捕获的 \code{kill -TERM}”无法实现；\code{kill} 对后台作业先发协作取消（\code{sleep}/\code{yes} 会正常返回并释放自己的对象图），500 毫秒不退才强杀，对外部进程则是 \code{TerminateProcess}。
-  \item \textbf{fork 与进程组}：没有 \code{fork}，管道每段是“同进程内的状态副本”，\code{sh -c} 也不是新进程。因此子 shell 看不到自己的独立 PID，\code{fg}/\code{bg} 不能真正挂起/恢复，作业控制是简化版。
+  \item \textbf{信号}：Windows 没有 POSIX 信号，\code{trap} 与“可捕获的 \code{kill -TERM}”无法实现；\code{kill} 对后台作业先中断并终止其作业对象中的外部子进程、置协作取消标志并唤醒所有线程，2 秒内不退出才强杀，对外部进程则是 \code{TerminateProcess}。\code{STOP}/\code{TSTP}/\code{CONT} 仅对本 shell 自己的后台作业有效。
+  \item \textbf{fork 与进程组}：没有 \code{fork}，管道每段是“同进程内的状态副本”，\code{sh -c} 也不是新进程。因此子 shell 看不到自己的独立 PID；后台作业的挂起/恢复通过 \code{SuspendThread} 加每作业的 Windows 作业对象冻结整棵子进程树实现，能真实停住并恢复本 shell 启动的作业，但不具备 POSIX 进程组、会话与控制终端的全部语义（不能对任意外部 PID 做 \code{kill -STOP}）。
   \item \textbf{权限模型}：一台机器一个身份，uid/gid 与组名做\emph{单项映射}（固定 1000 / 100 / \code{users}），用户名取当前账户；没有 setuid，没有内核强制的九位权限。模式位靠数据流记录（见 6.3 节），语义可见、可回读，但不参与内核的访问判定——真正拦写入的仍只有只读属性。
-  \item \textbf{进程替换}：\code{<(...)} 与 \code{>(...)} 未实现，按语法错误处理。用临时文件“假装”一个 \code{/dev/fd} 会改变流式语义，所以在拿到命名管道方案之前宁可明确不支持。
-  \item \textbf{调度优先级}：\code{nice} 接受 \code{-n} 并原样执行命令，实际优先级不变；Windows 没有 nice 值这一层抽象。
-  \item \textbf{命令路径缓存}：\code{hash} 永远报告空表（\code{hash: hash table empty}），执行时每次沿 \code{PATH} 重新查找；\code{-r} 是合法空操作。
-  \item \textbf{资源上限}：\code{ulimit} 未提供，Windows 的进程资源由内核配额决定，没有逐进程可调的 POSIX 上限。
+  \item \textbf{进程替换}：\code{<(...)} 与 \code{>(...)} 用每进程单实例命名管道实现，不落临时文件，保持真实流式语义。代价是路径是 Windows 设备路径 \code{\textbackslash\textbackslash.\textbackslash pipe\textbackslash winshell-ps-...}，而不是 \code{/dev/fd/N}；外部 Win32 消费者若先查询文件属性再打开（例如 \code{cmd /c type}），会提前消耗单实例管道并报 \code{All pipe instances are busy.}，shell 自身重定向与 applet 不受影响。没有客户端的进程替换在作用域结束时直接取消，不执行内层命令；已连接的若内层命令超时未结束，会终止其 Job Object 中的进程树。
+  \item \textbf{调度优先级}：Windows 只有 IDLE/BELOW\_NORMAL/NORMAL/ABOVE\_NORMAL/HIGH 五档优先级类，没有 Unix 的连续 nice 值；\code{nice} 与 \code{renice} 真实修改优先级类并把 \code{-20..19} 映射到这五档（同一档位内的不同数值不再有可观察差异），外部子进程在高于 \code{NORMAL} 时会显式同步父进程的优先级类。
+    \item \textbf{资源上限}：\code{ulimit} 未提供，Windows 的进程资源由内核配额决定，没有逐进程可调的 POSIX 上限。
   \item \textbf{控制终端}：\code{ps} 的 \code{TTY} 只能是 \code{?}；没有 \code{/dev/tty} 的等价物，依赖终端身份的程序行为会不同。
 \end{itemize}
 
 \subsection{实现上的取舍}
 
 \begin{itemize}
-  \item \code{sed} 与 \code{grep} 仍读完整输入流，遇到无限输入会被截断而不是提前退出；\code{cat}/\code{yes}/\code{head}/\code{wc} 已增量。
+  \item 命令路径缓存（\code{hash}）按 shell 会话维护一条 ARC 管理的链表，保存名称、解析后的路径与命中次数，并记录所属的 \code{PATH} 快照；\code{PATH} 一变化旧条目即失效。\code{-l} 输出可重放的 \code{builtin hash -p '路径' 名称}，\code{-t} 查询路径，\code{-d}/\code{-p}/\code{-r} 与 Bash 对齐。缓存只影响外部命令解析：\code{type -P}、\code{which}、\code{whereis} 始终直接搜索当前 \code{PATH}，而 \code{.cmd}/\code{.bat} 通过 \code{ComSpec} 的绝对路径启动，避免受父进程环境受限的相对程序名搜索失败。
+  \item 变量属性支持 \code{declare}/\code{typeset}/\code{readonly}/\code{local} 的 \code{-p/-g/-n/-r/-x/-i/-l/-u/-t/-a/-A}、\code{declare -f/-F} 函数查看、\code{+n/+x/+i/+l/+u/+t} 属性清除与 \code{declare +n} 解除引用、\code{export -n} 取消导出与 nameref 引用（链最多 32 层、数组下标目标、引用跟随读写/导出/只读/默认删除、\code{unset -n} 只删引用），局部帧快照保存并还原全部属性（含 trace）并清理/恢复局部数组元素。整数属性在所有写入路径做算术求值（\code{+=} 为旧值加新表达式），大小写属性仅转换后续写入的 ASCII 字母且不转换旧值，数组基名标量访问取 \code{a[0]}。数组有基元标记（索引/关联与是否赋过初值），支持 \code{declare/local -a/-A} 及集合字面量参数、\code{+a/+A} 的 bash 清除规则、类型互转报错、空数组 \code{a=()} 基元数据、显式/动态/算术下标复合赋值与自动下标混合、\code{\$\{!arr[@]\}} 键枚举、\code{\$\{arr[idx]:=v\}} 默认赋值、nameref 数组、关联数组字符串键读写/追加/复合赋值/删键/枚举/打印，标量赋值/追加到已有稀疏数组写入 \code{a[0]} 而不覆盖数组。边界是关联数组键枚举与值展开按字典序而非 bash 内部哈希顺序、复合字面量只支持 \code{[key]=value} 形式、不支持 \code{export -f} 函数导出与 \code{declare -fx} 组合、显式负下标字面量错误退出状态与 \code{declare +nt} 目标不存在时的 trace 细节尚未完全对齐、被局部遮蔽的全局 nameref 上 \code{declare -g name=值} 保守报循环错误、\code{declare} 无参数沿用 \code{set} 列表风格；这些都不影响读写、整数/大小写、只读保护与函数局部语义，详见第 5、6 章与 \code{man declare}。
+  \item \code{grep}（含 \code{-a/-I}）、\code{sed} 的标准输入与文件参数（含 \code{-i} 临时输出回写）、\code{tail}（\code{-n/-c} 固定窗口与 \code{-f}）以及 \code{awk} 都已按块逐行处理，\code{-m/-q/-l}、\code{q/N} 与 \code{awk exit} 会提前停止并让上游收到断管；\code{grep -I} 在块内看到 NUL 即停止并返回 0 匹配（已输出的早期匹配不撤回，与 GNU 的分块行为一致）。仍整读的路径是 \code{sort} 等本来就要求全量的命令（\code{tail} 在给定窗口为整个文件或遇到无换行长行时，内存需求由结果本身决定）。
+  \item 可编程补全（\code{complete}/\code{compopt}/\code{compgen}）已支持命令专属、\code{-D}/\code{-E}/\code{-I} 规格、\code{-F} 函数钩子与 \code{-C} 命令钩子、\code{-G} glob 规格、\code{-W}/\code{-P}/\code{-S}/\code{-X} 以及九个 \code{-o} 补全选项（含 \code{fullquote}/\code{noquote}/\code{filenames}）；\code{complete -p} 的选项打印顺序与 \code{-G} 位置与 Bash 对齐。\code{-G} 与 Bash 一样不按当前词前缀过滤；\code{-o filenames} 只对文件系统中真实存在的目录候选补尾随 \code{/}。这些行为由差分与交互断言覆盖，不使用会静默失效的占位实现。
+  \item 补全钩子的 \code{-F} 通过把 \code{COMP\_WORDS}、\code{COMP\_CWORD}、\code{COMP\_LINE}、\code{COMP\_POINT} 与 \code{COMPREPLY} 注入当前 shell 并直接调用函数实现，而不是像 Bash 那样在独立子进程或局部作用域中运行；补全结束后这些上下文变量以及函数内对全局变量的赋值会保留在当前 shell，这是与 Bash 的一处可见差异。
   \item \code{alias} 只在交互模式展开（与 bash 的非交互行为一致，但容易被误解）。
-  \item \code{<(...)} 进程替换、\code{[[ ]]}、\code{(( ))} 语句形式未实现；\code{\$(( ))} 求值本身完整可用。
-  \item \code{fmt} 用代价最优的动态规划断行（各行到 goal 的平方偏差最小），GNU 自己的贪心在某些极端宽度下会给出不同断点；行宽上限仍然一致。
+  \item \code{<(...)}/\code{>(...)} 进程替换已实现，基于命名管道的流式语义；\code{[[ ]]} 条件表达式、\code{(( ))} 算术命令与 \code{\$(( ))} 求值完整可用。
+  \item \code{fmt} 采用与 GNU coreutils 8.32 一致的代价最优动态规划断行：硬上限为行长严格小于 \code{-w}，默认目标宽度为 \code{width*187/200}（只给 \code{-g} 时宽度取 \code{goal+10}），末行不计长度代价，计入相邻行差、行基础代价与孤寡行代价，保留词间空格、句尾双空格与缩进，普通模式缩进变化会另起段落；\code{-s} 对每个原行内部同样做最优断行。
   \item 符号链接在无权限时降级为硬链接并告警——这是“能用”与“语义正确”之间的妥协，手册里明说。
   \item 未知短选项的严格度不统一：一部分 applet 像 GNU 一样报 \code{invalid option} 并以 2 退出，另一部分（历史遗留）仍静默忽略。选项表是逐命令手写的，没有拿 usage 字符串做数据驱动的统一校验——宁可漏报，也不愿把合法选项误拒。
 \end{itemize}
 
 \subsection{规模与生态}
 
-104 个 applet 覆盖的是高频命令，不是全部。GNU 的 coreutils、findutils、procps、diffutils 合起来有三百多个入口，这里做了三分之一强；\code{awk} 提供日常一行流所需的子集（字段、模式、BEGIN/END、数组、常用函数），\code{perl}、\code{vim}、\code{git} 这类要靠外部程序（\code{PATH} 里的照常能调）。也没有包管理器、插件体系、语法高亮补全、脚本调试器——它是一个 shell，不是一个发行版。
+107 个 applet 覆盖的是高频命令，不是全部（其中 \code{about}、\code{fortune}、\code{cowsay} 是 WinShell 自带的元信息与娱乐命令，不属于 GNU coreutils，均不联网、只使用编译进程序的数据）。GNU 的 coreutils、findutils、procps、diffutils 合起来有三百多个入口，这里做了三分之一强；\code{awk} 提供日常脚本所需的子集（字段、模式、BEGIN/END、数组、常用函数、getline、print/printf 输出重定向到文件或管道、\code{close}、支持递归/局部变量/数组按名传递的自定义函数，以及 \code{-f/-e} 程序源、\code{ARGV/ARGC}、\code{ENVIRON}、\code{system()}、\code{nextfile} 与单字符/段落/多字符/正则 \code{RS}、\code{RT}；另含 \code{sprintf()}、\code{match()}（第三参数数组会填 \code{arr[0]}、捕获组及 \code{arr[i,"start"]}/\code{arr[i,"length"]}）、\code{rand()/srand()}、\code{atan2()} 和按 SUBSEP 拼接的经典多维下标），但不含真正的嵌套数组 \code{a[i][j]}、\code{|} 与 \code{\&} 协进程；\code{perl}、\code{vim}、\code{git} 这类要靠外部程序（\code{PATH} 里的照常能调）。也没有包管理器、插件体系、语法高亮补全、脚本调试器——它是一个 shell，不是一个发行版。
 
 \subsection{安全边界}
 

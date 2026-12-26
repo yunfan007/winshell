@@ -315,6 +315,10 @@ static int quantify(rparse *rp, rnode *n) {
         }
         if (got && *rp->p == '}') {
             rp->p++;
+            if (hi >= 0 && hi < lo) {
+                rp->err = 1;
+                return 0;
+            }
             n->min = lo;
             n->max = hi;
             return 1;
@@ -427,7 +431,8 @@ static int m_one(rnode *n, const char *s, mstate *ms, const char **out) {
         }
         return 0;
     case RK_ANY:
-        if (s < ms->end && *s != '\n') {
+        /* GNU awk/sed 的 `.` 也匹配换行（多行记录/模式空间里的换行） */
+        if (s < ms->end) {
             *out = s + 1;
             return 1;
         }
@@ -504,18 +509,27 @@ static int m_seq_inner(rnode *n, const char *s, mstate *ms, const char **out) {
         if (!m_one(n, s, ms, &np)) return 0;
         return m_seq(n->next, np, ms, out);
     }
-    /* a quantifier may legitimately match as often as there are bytes left */
-    size_t room = (size_t)(ms->end - s) + 2;
+    /* 量词最多匹配到剩余字节数；先用 256 项栈缓冲，只有真的很长时才
+       动态扩容。旧实现按剩余输入一次性分配，导致在 100 KiB 无匹配文本上
+       每个起始位置都申请一次大数组（O(n^2) 分配）。 */
     const char *small[256];
     const char **pos = small;
     const char **heap = NULL;
-    if (room > sizeof(small) / sizeof(small[0])) {
-        heap = (const char **)xmalloc(room * sizeof(*heap));
-        pos = heap;
-    }
+    size_t cap = sizeof(small) / sizeof(small[0]);
     int count = 0;
     pos[0] = s;
-    while ((n->max < 0 || count < n->max) && (size_t)count + 2 < room) {
+    while (n->max < 0 || count < n->max) {
+        if ((size_t)count + 2 > cap) {
+            size_t ncap = cap * 2;
+            if (heap) {
+                heap = (const char **)xrealloc(heap, ncap * sizeof(*heap));
+            } else {
+                heap = (const char **)xmalloc(ncap * sizeof(*heap));
+                memcpy(heap, small, (size_t)(count + 1) * sizeof(*heap));
+            }
+            pos = heap;
+            cap = ncap;
+        }
         const char *np;
         if (!m_one(n, pos[count], ms, &np)) break;
         if (np == pos[count]) break;

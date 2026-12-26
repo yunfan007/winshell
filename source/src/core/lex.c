@@ -19,17 +19,15 @@
 
 static void wseg_scan(hnd self, arc_visit_fn visit, void *ctx) {
     wseg *s = (wseg *)self;
+    if (s->text) visit((hnd)s->text, ctx);
     if (s->next) visit((hnd)s->next, ctx);
-}
-
-static void wseg_dtor(hnd self) {
-    wseg *s = (wseg *)self;
-    if (s->text) xfree(s->text);
 }
 
 static void word_scan(hnd self, arc_visit_fn visit, void *ctx) {
     word *w = (word *)self;
     if (w->segs) visit((hnd)w->segs, ctx);
+    if (w->arr_elems) visit((hnd)w->arr_elems, ctx);
+    if (w->arr_key) visit((hnd)w->arr_key, ctx);
     if (w->next) visit((hnd)w->next, ctx);
 }
 
@@ -37,18 +35,15 @@ static void token_scan(hnd self, arc_visit_fn visit, void *ctx) {
     token *t = (token *)self;
     if (t->w) visit((hnd)t->w, ctx);
     if (t->next) visit((hnd)t->next, ctx);
-}
-
-static void token_dtor(hnd self) {
-    token *t = (token *)self;
-    if (t->heredoc) xfree(t->heredoc);
-    if (t->hd_delim) xfree(t->hd_delim);
-    if (t->arith) xfree(t->arith);
+    if (t->heredoc) visit((hnd)t->heredoc, ctx);
+    if (t->hd_delim) visit((hnd)t->hd_delim, ctx);
+    if (t->arith) visit((hnd)t->arith, ctx);
+    if (t->cond) visit((hnd)t->cond, ctx);
 }
 
 wseg *wseg_new(void) {
     wseg *s = arc_new_obj(wseg, ARC_T_WSEG);
-    arc_hooks((hnd)s, wseg_dtor, wseg_scan);
+    arc_hooks((hnd)s, NULL, wseg_scan);
     return s;
 }
 
@@ -61,7 +56,7 @@ word *word_new(void) {
 token *token_new(toktype type) {
     token *tk = arc_new_obj(token, ARC_T_TOKEN);
     tk->type = type;
-    arc_hooks((hnd)tk, token_dtor, token_scan);
+    arc_hooks((hnd)tk, NULL, token_scan);
     return tk;
 }
 
@@ -72,7 +67,7 @@ void token_free(token *t) { arc_release(t); }
 void word_add_seg(word *w, segkind kind, const char *text, int quoted) {
     wseg *s = wseg_new();
     s->kind = kind;
-    s->text = text ? xstrdup(text) : NULL;
+    s->text = astr_new(text);
     s->quoted = quoted;
     if (!w->segs) w->segs = s;
     else w->tail->next = s;
@@ -82,21 +77,15 @@ void word_add_seg(word *w, segkind kind, const char *text, int quoted) {
 void word_add_lit(word *w, const char *s, size_t n, int quoted) {
     if (!n && !quoted) return;
     if (w->tail && w->tail->kind == SEG_LIT && w->tail->quoted == quoted) {
-        size_t old = w->tail->text ? strlen(w->tail->text) : 0;
-        /* The new slice may point into the very buffer being grown (a caller
-           appending `text + n` of the same segment); remember the offset so
-           realloc cannot leave `s` dangling. */
-        size_t off = (size_t)-1;
-        if (s && w->tail->text && s >= w->tail->text && s <= w->tail->text + old)
-            off = (size_t)(s - w->tail->text);
-        w->tail->text = (char *)xrealloc(w->tail->text, old + n + 1);
-        if (off != (size_t)-1) s = w->tail->text + off;
-        memcpy(w->tail->text + old, s, n);
-        w->tail->text[old + n] = 0;
+        astr_append(&w->tail->text, s, n);
     } else {
-        char *p = xstrndup(s, n);
-        word_add_seg(w, SEG_LIT, p, quoted);
-        xfree(p);
+        wseg *seg = wseg_new();
+        seg->kind = SEG_LIT;
+        seg->text = astr_new_n(s, n);
+        seg->quoted = quoted;
+        if (!w->segs) w->segs = seg;
+        else w->tail->next = seg;
+        w->tail = seg;
     }
 }
 
@@ -157,6 +146,35 @@ static size_t scan_cmdsub(lx *L) {
         j++;
     }
     return (size_t)-1;
+}
+
+/* 处理 <(list) / >(list)：与 $() 共用括号配对扫描，但把整段内层命令保存成
+ * 进程替换段，等 expand.c 在求值时创建命名管道并返回可打开的设备路径。
+ * 只在未加引号的词法位置触发；引号内仍是普通字面量。 */
+static void lex_procsub(lx *L, word *w) {
+    char dir = (char)peek(L);
+    size_t open = L->i + 1; /* points at '(' */
+    lx tmp = *L;
+    tmp.i = open;
+    size_t close = scan_cmdsub(&tmp);
+    if (close == (size_t)-1) {
+        set_err(L, "syntax error: unexpected end of file while looking for `)'");
+        return;
+    }
+    const char *start = L->s + open + 1;
+    size_t len = close - (open + 1);
+    int nonspace = 0;
+    for (size_t k = 0; k < len; k++)
+        if (!isspace((unsigned char)start[k])) { nonspace = 1; break; }
+    if (!nonspace) {
+        set_err(L, "syntax error near unexpected token `)'");
+        L->i = close + 1;
+        return;
+    }
+    char *inner = xstrndup(start, len);
+    word_add_seg(w, dir == '<' ? SEG_PROCSUB_IN : SEG_PROCSUB_OUT, inner, 0);
+    xfree(inner);
+    L->i = close + 1;
 }
 
 /* 处理 $'...'：按 C 字符串规则解释转义，结果作为字面段写入 word。
@@ -391,6 +409,12 @@ static word *lex_word(lx *L) {
     int had_quote = 0;
     for (;;) {
         int c = peek(L);
+        if ((c == '<' || c == '>') && peek2(L) == '(') {
+            lex_procsub(L, w);
+            if (L->err) break;
+            at_start = 0;
+            continue;
+        }
         if (at_delim(c)) break;
         if (c == '\'') {
             L->i++;
@@ -530,6 +554,11 @@ static int brace_alts(const char *body, size_t len, strvec *out) {
         long b = strtol(dots + 2, &end2, 10);
         range_overflow |= errno == ERANGE;
         if (!range_overflow && end1 == dots && end2) {
+            /* {01..03} / {1..03}: 只要有一端带前导零，就按较宽的位数补零 */
+            size_t w1 = (size_t)(end1 - text), w2 = (size_t)(end2 - (dots + 2));
+            int zero_pad = ((w1 > 1 && text[0] == '0') ||
+                            (w2 > 1 && dots[2] == '0'));
+            int width = (int)(w1 > w2 ? w1 : w2);
             long step = 1;
             if (*end2) {
                 if (end2[0] != '.' || end2[1] != '.' || !end2[2]) {
@@ -553,7 +582,10 @@ static int brace_alts(const char *body, size_t len, strvec *out) {
             if (a <= b) {
                 for (long v = a; v <= b;) {
                     char buf[32];
-                    snprintf(buf, sizeof(buf), "%ld", v);
+                    if (zero_pad && v >= 0)
+                        snprintf(buf, sizeof(buf), "%0*ld", width, v);
+                    else
+                        snprintf(buf, sizeof(buf), "%ld", v);
                     sv_push(out, buf);
                     if (out->count > 100000 || v >= b || v > LONG_MAX - step) break;
                     v += step;
@@ -561,7 +593,10 @@ static int brace_alts(const char *body, size_t len, strvec *out) {
             } else {
                 for (long v = a; v >= b;) {
                     char buf[32];
-                    snprintf(buf, sizeof(buf), "%ld", v);
+                    if (zero_pad && v >= 0)
+                        snprintf(buf, sizeof(buf), "%0*ld", width, v);
+                    else
+                        snprintf(buf, sizeof(buf), "%ld", v);
                     sv_push(out, buf);
                     if (out->count > 100000 || v <= b || v < LONG_MIN + step) break;
                     v -= step;
@@ -625,7 +660,7 @@ static word *word_clone_replacing(word *w, wseg *target, const char *alt) {
     word *nw = word_new();
     for (wseg *s = w->segs; s; s = s->next) {
         if (s == target) {
-            const char *body = s->text ? s->text : "";
+            const char *body = s->text ? astr_cstr(s->text) : "";
             const char *lb = strchr(body, '{');
             const char *rb = lb ? strchr(lb, '}') : NULL;
             if (!lb || !rb) {
@@ -636,9 +671,10 @@ static word *word_clone_replacing(word *w, wseg *target, const char *alt) {
             word_add_lit(nw, alt, strlen(alt), 0);
             word_add_lit(nw, rb + 1, strlen(rb + 1), 0);
         } else if (s->kind == SEG_LIT) {
-            word_add_lit(nw, s->text ? s->text : "", s->text ? strlen(s->text) : 0, s->quoted);
+            const char *st = astr_cstr(s->text);
+            word_add_lit(nw, st, strlen(st), s->quoted);
         } else {
-            word_add_seg(nw, s->kind, s->text, s->quoted);
+            word_add_seg(nw, s->kind, astr_cstr(s->text), s->quoted);
         }
     }
     return nw;
@@ -649,7 +685,7 @@ static word *word_clone_replacing(word *w, wseg *target, const char *alt) {
 static word *brace_expand_word(word *w) {
     for (wseg *s = w->segs; s; s = s->next) {
         if (s->kind != SEG_LIT || s->quoted || !s->text) continue;
-        const char *lb = strchr(s->text, '{');
+        const char *lb = strchr(astr_cstr(s->text), '{');
         if (!lb) continue;
         const char *rb = strchr(lb + 1, '}');
         if (!rb) continue;
@@ -690,7 +726,7 @@ static char *word_literal(const word *w) {
     strbuf b;
     sb_init(&b);
     for (const wseg *s = w->segs; s; s = s->next)
-        if (s->kind == SEG_LIT && s->text) sb_adds(&b, s->text);
+        if (s->kind == SEG_LIT && s->text) sb_adds(&b, astr_cstr(s->text));
     return sb_steal(&b);
 }
 
@@ -770,7 +806,7 @@ static void collect_heredocs(lx *L, hd_pending *hds, int nhd) {
     for (int h = 0; h < nhd; h++) {
         if (hds[h].need_word) continue; /* `<<` without delimiter: already an error */
         token *tk = hds[h].tk;
-        const char *delim = tk->hd_delim ? tk->hd_delim : "";
+        const char *delim = astr_cstr(tk->hd_delim);
         strbuf body;
         sb_init(&body);
         size_t dlen = strlen(delim);
@@ -794,9 +830,195 @@ static void collect_heredocs(lx *L, hd_pending *hds, int nhd) {
             sb_addc(&body, '\n');
             if (L->s[L->i] == '\n') L->i++;
         }
-        if (tk->heredoc) xfree(tk->heredoc);
-        tk->heredoc = sb_steal(&body);
+        astr_set_steal(&tk->heredoc, sb_steal(&body));
     }
+}
+
+static size_t scan_brace_block(const char *s, size_t i) {
+    /* s[i] == '{'：跳过配对的 ${...}，引号内的花括号不算 */
+    int depth = 1;
+    int sq = 0, dq = 0;
+    i++;
+    while (s[i] && depth) {
+        char ch = s[i];
+        if (sq) {
+            if (ch == '\'') sq = 0;
+            i++;
+            continue;
+        }
+        if (dq) {
+            if (ch == '\\' && s[i + 1]) {
+                i += 2;
+                continue;
+            }
+            if (ch == '"') dq = 0;
+            i++;
+            continue;
+        }
+        if (ch == '\\' && s[i + 1]) {
+            i += 2;
+            continue;
+        }
+        if (ch == '\'') { sq = 1; i++; continue; }
+        if (ch == '"') { dq = 1; i++; continue; }
+        if (ch == '{') depth++;
+        else if (ch == '}') {
+            depth--;
+            if (!depth) { i++; break; }
+        }
+        i++;
+    }
+    return i;
+}
+
+/* 扫描 `[[ ... ]]`，L->i 指向第一个 '['。返回内部表达式原文（调用方释放），
+ * 并把 L->i 移到闭合 `]]` 之后；引号、${...}、$(...) 与反引号里的 `]]` 不算。 */
+static char *scan_cond(lx *L) {
+    size_t i = L->i + 2;
+    size_t start = i;
+    int sq = 0, dq = 0;
+    while (L->s[i]) {
+        char ch = L->s[i];
+        if (sq) {
+            if (ch == '\'') sq = 0;
+            i++;
+            continue;
+        }
+        if (dq) {
+            if (ch == '\\' && L->s[i + 1]) { i += 2; continue; }
+            if (ch == '"') { dq = 0; i++; continue; }
+            if (ch == '`') {
+                size_t j = i + 1;
+                while (L->s[j] && L->s[j] != '`') {
+                    if (L->s[j] == '\\' && L->s[j + 1]) j++;
+                    j++;
+                }
+                i = L->s[j] ? j + 1 : j;
+                continue;
+            }
+            if (ch == '$' && L->s[i + 1] == '(') {
+                lx T = *L;
+                T.i = i + 1;
+                size_t j = scan_cmdsub(&T);
+                i = j ? j : i + 2;
+                continue;
+            }
+            if (ch == '$' && L->s[i + 1] == '{') {
+                i = scan_brace_block(L->s, i + 1);
+                continue;
+            }
+            i++;
+            continue;
+        }
+        if (ch == '\\' && L->s[i + 1]) { i += 2; continue; }
+        if (ch == '\'') { sq = 1; i++; continue; }
+        if (ch == '"') { dq = 1; i++; continue; }
+        if (ch == '`') {
+            size_t j = i + 1;
+            while (L->s[j] && L->s[j] != '`') {
+                if (L->s[j] == '\\' && L->s[j + 1]) j++;
+                j++;
+            }
+            i = L->s[j] ? j + 1 : j;
+            continue;
+        }
+        if (ch == '$' && L->s[i + 1] == '{') {
+            i = scan_brace_block(L->s, i + 1);
+            continue;
+        }
+        if (ch == '$' && L->s[i + 1] == '(') {
+            lx T = *L;
+            T.i = i + 1;
+            size_t j = scan_cmdsub(&T);
+            i = j ? j : i + 2;
+            continue;
+        }
+        if (ch == ']' && L->s[i + 1] == ']') {
+            int prev_ok = (i == start) || isspace((unsigned char)L->s[i - 1]);
+            char nx = L->s[i + 2];
+            int next_ok = (nx == 0 || isspace((unsigned char)nx) || nx == ';' ||
+                           nx == '&' || nx == '|' || nx == ')' || nx == '#');
+            if (prev_ok && next_ok) {
+                char *inner = xstrndup(L->s + start, i - start);
+                L->i = i + 2;
+                return inner;
+            }
+        }
+        i++;
+    }
+    set_err(L, "syntax error: unexpected end of file while looking for `]]'");
+    return NULL;
+}
+
+/* `arr=` / `arr+=` immediately followed by `(` starts a compound array
+ * assignment.  The LHS word is a single unquoted literal ending in '='. */
+static int array_lhs_word(const word *w) {
+    if (!w || !w->segs || w->segs->next || w->segs->kind != SEG_LIT || w->segs->quoted ||
+        !w->segs->text)
+        return 0;
+    const char *s = astr_cstr(w->segs->text);
+    size_t n = strlen(s);
+    if (n < 2 || s[n - 1] != '=') return 0;
+    if (memchr(s, '[', n - 1)) return 0;
+    return assign_lhs_parse(s, n - 1, NULL, NULL, NULL);
+}
+
+/* Inside `arr=(...)`, an element may start with `[subscript]=value` (the
+ * subscript itself may contain expansions such as `[$i]`).  Split the element
+ * word into ew->arr_key and the value part once we see the closing `]=`.
+ * Words that do not carry this exact form stay ordinary element values. */
+static void split_array_elem_key(word *ew) {
+    if (!ew || ew->arr_key || !ew->segs || ew->segs->kind != SEG_LIT || ew->segs->quoted ||
+        !ew->segs->text)
+        return;
+    const char *s0 = astr_cstr(ew->segs->text);
+    if (s0[0] != '[') return;
+    wseg *cs = NULL;
+    const char *close = NULL;
+    for (wseg *s = ew->segs; s && !cs; s = s->next) {
+        if (s->kind != SEG_LIT || !s->text) continue;
+        const char *t = astr_cstr(s->text);
+        const char *p = (s == ew->segs) ? t + 1 : t;
+        while (*p) {
+            if (*p == ']' && p[1] == '=') {
+                cs = s;
+                close = p;
+                break;
+            }
+            p++;
+        }
+    }
+    if (!cs) return;
+    const char *ct = astr_cstr(cs->text);
+
+    word *key = word_new();
+    if (cs == ew->segs) {
+        if (close > s0 + 1) word_add_lit(key, s0 + 1, (size_t)(close - (s0 + 1)), ew->segs->quoted);
+    } else {
+        if (s0[1]) word_add_lit(key, s0 + 1, strlen(s0 + 1), ew->segs->quoted);
+        for (wseg *s = ew->segs->next; s && s != cs; s = s->next)
+            word_add_seg(key, s->kind, s->text ? astr_cstr(s->text) : NULL, s->quoted);
+        if (close > ct) word_add_lit(key, ct, (size_t)(close - ct), cs->quoted);
+    }
+    if (!key->segs) {
+        word_free(key);
+        return; /* empty subscript: not the `[idx]=value` form */
+    }
+
+    word *val = word_new();
+    const char *after = close + 2;
+    if (*after) word_add_lit(val, after, strlen(after), cs->quoted);
+    for (wseg *s = cs->next; s; s = s->next)
+        word_add_seg(val, s->kind, s->text ? astr_cstr(s->text) : NULL, s->quoted);
+
+    ew->arr_key = key;
+    hnd old = (hnd)ew->segs;
+    ew->segs = val->segs;
+    ew->tail = val->tail;
+    val->segs = NULL;
+    val->tail = NULL;
+    word_free(val);
+    if (old) arc_release(old);
 }
 
 /* 词法入口：把一行（可以是多行脚本，内部按换行切）转换成 token 链表。
@@ -822,10 +1044,18 @@ token *lex_line(const char *line, char **errmsg) {
 #define EMIT(tk)                                                                 \
     do {                                                                         \
         token *emit_one_ = (tk);                                                 \
+        int was_start_ = cmd_start;                                              \
         if (!head) head = emit_one_;                                             \
         else tail->next = emit_one_;                                             \
         tail = emit_one_;                                                        \
-        cmd_start = (emit_one_->type == T_SEMI || emit_one_->type == T_AND ||    \
+        int intro_ = was_start_ && emit_one_->type == T_WORD &&                  \
+            (word_is_kw(emit_one_->w, "then") || word_is_kw(emit_one_->w, "do") ||\
+             word_is_kw(emit_one_->w, "else") || word_is_kw(emit_one_->w, "elif") ||\
+             word_is_kw(emit_one_->w, "if") || word_is_kw(emit_one_->w, "while") ||\
+             word_is_kw(emit_one_->w, "until") ||                                 \
+             word_is_kw(emit_one_->w, "!") || word_is_kw(emit_one_->w, "time"));  \
+        cmd_start = intro_ ||                                                    \
+                    (emit_one_->type == T_SEMI || emit_one_->type == T_AND ||    \
                      emit_one_->type == T_OR || emit_one_->type == T_AMP ||      \
                      emit_one_->type == T_LPAREN || emit_one_->type == T_LBRACE ||\
                      emit_one_->type == T_DSEMI || emit_one_->type == T_SEMIAMP ||\
@@ -855,11 +1085,20 @@ token *lex_line(const char *line, char **errmsg) {
             continue;
         }
         if (c == '#') break;
+        if (cmd_start && c == '[' && L.s[L.i + 1] == '[' &&
+            at_delim((unsigned char)L.s[L.i + 2])) {
+            char *inner = scan_cond(&L);
+            if (!inner) break;
+            token *tk = token_new(T_COND);
+            astr_set_steal(&tk->cond, inner);
+            EMIT(tk);
+            continue;
+        }
         if (c == '(' && peek2(&L) == '(' && (cmd_start || after_for)) {
             char *body = scan_arith(&L);
             if (!body) break;
             token *tk = token_new(T_ARITH);
-            tk->arith = body;
+            astr_set_steal(&tk->arith, body);
             EMIT(tk);
             continue;
         }
@@ -933,23 +1172,37 @@ token *lex_line(const char *line, char **errmsg) {
             EMIT(token_new(T_RBRACE));
             continue;
         }
-        if (c == '<' || c == '>' || isdigit(c)) {
+        int procsub_word = ((c == '<' || c == '>') && peek2(&L) == '(');
+        if (!procsub_word && (c == '<' || c == '>' || isdigit(c))) {
             size_t save = L.i;
             int fd = -1;
             if (isdigit(c)) {
                 unsigned val = 0;
+                int overflow = 0;
+                /* 先扫完整串数字再判断：`touch -t 202001020304.05` 或
+                   `echo 1234567890123` 里超过 INT_MAX 的数字只是普通单词，
+                   只有紧贴重定向符号时才需要当文件描述符号报错。 */
                 while (isdigit(peek(&L))) {
                     unsigned digit = (unsigned)(peek(&L) - '0');
-                    if (val > ((unsigned)INT_MAX - digit) / 10u) {
-                        set_err(&L, "file descriptor number is too large");
-                        break;
+                    if (!overflow) {
+                        if (val > ((unsigned)INT_MAX - digit) / 10u) overflow = 1;
+                        else val = val * 10u + digit;
                     }
-                    val = val * 10u + digit;
                     L.i++;
                 }
-                if (L.err) break;
-                if (peek(&L) != '<' && peek(&L) != '>') L.i = save; /* plain word */
-                else fd = (int)val;
+                /* `123<(...)` 不是 fd 前缀重定向：数字与进程替换属于同一个词 */
+                int followed_procsub = ((peek(&L) == '<' || peek(&L) == '>') &&
+                                        peek2(&L) == '(');
+                if ((!followed_procsub && peek(&L) != '<' && peek(&L) != '>')) {
+                    L.i = save; /* plain word */
+                } else if (followed_procsub) {
+                    L.i = save; /* plain word + process substitution */
+                } else if (overflow) {
+                    set_err(&L, "file descriptor number is too large");
+                    break;
+                } else {
+                    fd = (int)val;
+                }
             }
             if (peek(&L) == '<' || peek(&L) == '>') {
                 token *tk = token_new(T_REDIR);
@@ -1002,6 +1255,9 @@ token *lex_line(const char *line, char **errmsg) {
                             }
                             tk->target_fd = (int)v;
                         }
+                    } else if (peek(&L) == '>') { /* <> read/write */
+                        L.i++;
+                        tk->rkind = R_RDWR;
                     } else {
                         tk->rkind = R_IN;
                     }
@@ -1010,6 +1266,9 @@ token *lex_line(const char *line, char **errmsg) {
                     if (peek(&L) == '>') {
                         L.i++;
                         tk->rkind = R_APPEND;
+                    } else if (peek(&L) == '|') { /* >| force clobber */
+                        L.i++;
+                        tk->rkind = R_CLOBBER;
                     } else if (peek(&L) == '&') {
                         L.i++;
                         tk->rkind = R_DUP;
@@ -1055,13 +1314,66 @@ token *lex_line(const char *line, char **errmsg) {
                     if (hds[h].tk == hd_redir && hds[h].need_word) {
                         hds[h].need_word = 0;
                         hd_redir->hd_quoted = word_is_quoted(w);
-                        hd_redir->hd_delim = word_literal(w);
+                        astr_set_steal(&hd_redir->hd_delim, word_literal(w));
                         break;
                     }
                 }
                 word_free(w);
                 hd_redir = NULL;
                 continue;
+            }
+            /* `arr=(one two "three four")`: consume the parenthesized
+               element list right here so the parser still sees one word. */
+            if (array_lhs_word(w) && peek(&L) == '(') {
+                L.i++;
+                w->arr_lit = 1;
+                word *eh = NULL, *et = NULL;
+                for (;;) {
+                    while (peek(&L) == ' ' || peek(&L) == '\t' || peek(&L) == '\r' ||
+                           peek(&L) == '\n')
+                        L.i++;
+                    if (peek(&L) == '\\' && peek2(&L) == '\n') {
+                        L.i += 2;
+                        continue;
+                    }
+                    if (peek(&L) == 0) {
+                        set_err(&L, "syntax error: unexpected end of file while looking for `)'");
+                        break;
+                    }
+                    if (peek(&L) == ')') {
+                        L.i++;
+                        break;
+                    }
+                    if (peek(&L) == '#') {
+                        while (peek(&L) && peek(&L) != '\n') L.i++;
+                        continue;
+                    }
+                    size_t estart = L.i;
+                    word *ew = lex_word(&L);
+                    if (L.err) {
+                        word_free(ew);
+                        break;
+                    }
+                    if (!ew) {
+                        if (L.i == estart) L.i++;
+                        continue;
+                    }
+                    ew = brace_expand_word(ew);
+                    while (ew) {
+                        word *nx = ew->next;
+                        ew->next = NULL;
+                        split_array_elem_key(ew);
+                        if (et) et->next = ew;
+                        else eh = ew;
+                        et = ew;
+                        ew = nx;
+                    }
+                }
+                w->arr_elems = eh;
+                if (L.err) {
+                    word_free(w);
+                    break;
+                }
             }
             w = brace_expand_word(w);
             for (word *one = w; one;) {

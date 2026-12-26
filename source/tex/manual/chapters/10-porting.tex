@@ -1,6 +1,6 @@
 \chapter{Windows 移植陷阱}
 
-把 Linux 的命令行语义搬到 Win32 上，坑集中在六处。这一章按“现象—根因—做法—残余”逐条说明，因为它们决定了这个 shell 到底像不像 Linux。
+把 Linux 的命令行语义搬到 Win32 上，坑集中在七处。这一章按“现象—根因—做法—残余”逐条说明，因为它们决定了这个 shell 到底像不像 Linux。
 
 \section{文本与二进制模式（CRLF）}
 
@@ -11,6 +11,16 @@
 \term{做法}：所有文件与标准流一律二进制模式。内部统一用 \code{CreateFileW} 加 \code{ReadFile}/\code{WriteFile}，绕开 CRT 的翻译层；必须用 CRT 流的地方显式 \code{\_setmode(\_fileno(f), \_O\_BINARY)}。\code{dos2unix}/\code{unix2dos} 反过来把 \code{\textbackslash r\textbackslash n} 与 \code{\textbackslash n} 当数据处理，因此它们的行为与 Linux 版本一致。
 
 \term{残余}：外部 Windows 程序（例如 \code{notepad}）写出的仍是 CRLF；用 \code{cat} 看到 \code{\textasciicircum M} 是文件本身如此，不是 shell 的问题。
+
+\section{\code{long double} 与 CRT 格式化}
+
+\term{现象}：\code{bc} 里 \code{scale=3; 1/8} 输出 \code{0.000}，而 \code{1+2} 正常输出 \code{3}。
+
+\term{根因}：内部用 80 位 \code{long double} 计算，结果通过 \code{vsnprintf} 的 \code{\%.*Lf} 输出；MinGW-w64 链接的 UCRT 对 \code{L} 修饰符的取参宽度与 GCC 的 \code{long double} ABI 不一致，整数路径不走浮点格式化所以看不出问题。\code{dd} 的管道读也有同类差异：写端关闭后 \code{ReadFile} 返回 \code{FALSE} 且 \code{GetLastError()} 为 \code{ERROR\_BROKEN\_PIPE}，并非 \code{got==0}，若只判返回值会误报“read error: No error”。
+
+\term{做法}：\code{bc} 不再把 \code{long double} 交给 \code{\%Lf}，改为按 \code{scale} 先向零截断，再手工展开整数与小数位（\code{|x|<1} 省略前导 0，与 GNU \code{bc} 一致）；所有管道读取都把 \code{ERROR\_BROKEN\_PIPE}/\code{ERROR\_HANDLE\_EOF}/\code{ERROR\_NO\_DATA} 当净 EOF，其余错误才置失败。
+
+\term{残余}：\code{bc} 仍是 \code{long double} 近似而非任意精度，超出约 18 位有效数字后与 GNU \code{bc} 不再逐位一致。
 
 \section{控制台与管道是两套 API}
 
@@ -38,9 +48,9 @@
 
 \term{根因}：POSIX 用 \code{SIGPIPE} 安静地杀掉写入方；Windows 只返回错误码。
 
-\term{做法}：所有写路径把 \code{ERROR\_BROKEN\_PIPE}、\code{ERROR\_NO\_DATA} 当作“对端已关闭”，静默停止并正常退出（退出码按 Unix 惯例置 141 或 0，视命令而定）；\code{cat}、\code{yes}、\code{head}、\code{wc} 改为增量读写，边读边写、边写边检查，因此 \code{yes | cat | head -n 1} 会立刻收敛。\code{SetConsoleCtrlHandler} 接管 \code{Ctrl+C}，把中断转成当前命令的取消，而不是整组进程暴毙。
+\term{做法}：所有写路径把 \code{ERROR\_BROKEN\_PIPE}、\code{ERROR\_NO\_DATA} 当作“对端已关闭”，静默停止并正常退出（退出码按 Unix 惯例置 141 或 0，视命令而定）；\code{cat}、\code{yes}、\code{head}、\code{wc} 以及 \code{grep}/\code{sed} 的标准输入路径都改为增量读写，边读边写、边写边检查，因此 \code{yes | cat | head -n 1}、\code{yes | grep -m 1 y} 与 \code{yes | sed 2q} 都会立刻收敛。\code{SetConsoleCtrlHandler} 接管 \code{Ctrl+C}，把中断转成当前命令的取消，而不是整组进程暴毙。
 
-\term{残余}：\code{sed}、\code{grep} 仍是“读完整流再处理”，\code{yes | sed 2q} 这类无限输入会被截断而不是立即退出。手册里写明了。
+\term{残余}：\code{grep -a/-I} 已改为 64 KiB 块流式判定，\code{-a} 保留 NUL 原字节，\code{-I} 在块内看到 NUL 后按 0 匹配处理（与 GNU 一样，已输出的早期匹配不撤回）；\code{awk} 已逐行流式读取，\code{sort} 本来就需要全量；\code{sed} 的多文件连续流与 \code{-i}、\code{tail} 的末尾窗口与 \code{-f} 也都按块/固定窗口处理。手册里写明了这些边界。
 
 \section{文件共享模式}
 

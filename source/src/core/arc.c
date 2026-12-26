@@ -54,6 +54,7 @@ static int g_collecting;
 static const char *const g_type_names[ARC_T_COUNT] = {
     "none", "shell", "job",    "cmdlist", "andor", "pipeline", "cmd",
     "word", "wseg",  "redir",  "token",   "case",  "file",
+    "str",  "array", "flag", "var", "vsave", "func", "hash", "procsub",
 };
 
 const char *arc_type_name(uint16_t type) {
@@ -171,6 +172,196 @@ void arc_hooks(hnd h, arc_dtor_fn dtor, arc_scan_fn scan) {
         h->scan = scan;
     }
     arc_unlock();
+}
+
+/* ---------------------------------------------------- strings / arrays / flags */
+
+static void astr_dtor(hnd self) {
+    arc_str *s = (arc_str *)self;
+    if (s->data) xfree(s->data);
+    s->data = NULL;
+    s->len = s->cap = 0;
+}
+
+arc_str *astr_new_n(const char *text, size_t n) {
+    if (!text) return NULL;
+    arc_str *s = arc_new_obj(arc_str, ARC_T_STR);
+    arc_hooks((hnd)s, astr_dtor, NULL);
+    s->data = (char *)xmalloc(n + 1);
+    if (n) memcpy(s->data, text, n);
+    s->data[n] = 0;
+    s->len = n;
+    s->cap = n + 1;
+    return s;
+}
+
+arc_str *astr_new(const char *text) {
+    return text ? astr_new_n(text, strlen(text)) : NULL;
+}
+
+arc_str *astr_steal(char *owned) {
+    if (!owned) return NULL;
+    arc_str *s = arc_new_obj(arc_str, ARC_T_STR);
+    arc_hooks((hnd)s, astr_dtor, NULL);
+    s->data = owned;
+    s->len = strlen(owned);
+    s->cap = s->len + 1;
+    return s;
+}
+
+const char *astr_cstr(const arc_str *s) { return (s && s->data) ? s->data : ""; }
+size_t astr_len(const arc_str *s) { return s ? s->len : 0; }
+
+void astr_set_steal(arc_str **slot, char *owned) {
+    if (!slot) {
+        if (owned) xfree(owned);
+        return;
+    }
+    arc_str *ns = astr_steal(owned);
+    if (*slot) arc_release(*slot);
+    *slot = ns;
+}
+
+void astr_set_n(arc_str **slot, const char *text, size_t n) {
+    if (!slot) return;
+    if (!text) {
+        if (*slot) arc_release(*slot);
+        *slot = NULL;
+        return;
+    }
+    arc_str *ns = astr_new_n(text, n);
+    if (*slot) arc_release(*slot);
+    *slot = ns;
+}
+
+void astr_set(arc_str **slot, const char *text) {
+    if (!text) {
+        if (slot && *slot) {
+            arc_release(*slot);
+            *slot = NULL;
+        }
+        return;
+    }
+    astr_set_n(slot, text, strlen(text));
+}
+
+void astr_append(arc_str **slot, const char *s, size_t n) {
+    if (!slot || !s) return;
+    if (!*slot) *slot = astr_new("");
+    arc_str *a = *slot;
+    if (n == 0) return;
+    /* s 可能指向正在被 realloc 的旧缓冲区：先记下偏移，扩容后修正。 */
+    size_t off = (size_t)-1;
+    if (a->data && s >= a->data && s <= a->data + a->len) off = (size_t)(s - a->data);
+    size_t need = a->len + n + 1;
+    if (need > a->cap) {
+        size_t cap = a->cap ? a->cap : 16;
+        while (cap < need) cap *= 2;
+        a->data = (char *)xrealloc(a->data, cap);
+        a->cap = cap;
+    }
+    if (off != (size_t)-1) s = a->data + off;
+    memcpy(a->data + a->len, s, n);
+    a->len += n;
+    a->data[a->len] = 0;
+}
+
+static void arcarr_dtor(hnd self) {
+    arc_array *a = (arc_array *)self;
+    if (a->items) xfree(a->items);
+    a->items = NULL;
+    a->count = a->cap = 0;
+}
+
+static void arcarr_scan(hnd self, arc_visit_fn visit, void *ctx) {
+    arc_array *a = (arc_array *)self;
+    for (size_t i = 0; i < a->count; i++)
+        if (a->items[i]) visit(a->items[i], ctx);
+}
+
+arc_array *arcarr_new(void) {
+    arc_array *a = arc_new_obj(arc_array, ARC_T_ARRAY);
+    arc_hooks((hnd)a, arcarr_dtor, arcarr_scan);
+    return a;
+}
+
+void arcarr_push(arc_array *v, hnd item) {
+    if (!v || !item) return;
+    if (v->count == v->cap) {
+        size_t cap = v->cap ? v->cap * 2 : 4;
+        v->items = (hnd *)xrealloc(v->items, cap * sizeof(*v->items));
+        v->cap = cap;
+    }
+    v->items[v->count++] = item;
+}
+
+void arcarr_clear(arc_array *v) {
+    if (!v) return;
+    for (size_t i = 0; i < v->count; i++)
+        if (v->items[i]) arc_release(v->items[i]);
+    v->count = 0;
+}
+
+size_t arcarr_count(const arc_array *v) { return v ? v->count : 0; }
+hnd arcarr_get(const arc_array *v, size_t i) {
+    return (v && i < v->count) ? v->items[i] : NULL;
+}
+
+hnd arcarr_take(arc_array *v, size_t i) {
+    if (!v || i >= v->count) return NULL;
+    hnd h = v->items[i];
+    if (i + 1 < v->count)
+        memmove(&v->items[i], &v->items[i + 1], (v->count - i - 1) * sizeof(*v->items));
+    v->count--;
+    return h;
+}
+
+arc_array *astrvec_new(void) { return arcarr_new(); }
+void astrvec_clear(arc_array *v) { arcarr_clear(v); }
+void astrvec_push(arc_array *v, const char *s) {
+    if (!v) return;
+    arcarr_push(v, (hnd)astr_new(s ? s : ""));
+}
+
+void astrvec_push_steal(arc_array *v, char *owned) {
+    if (!v) {
+        if (owned) xfree(owned);
+        return;
+    }
+    arc_str *s = astr_steal(owned);
+    arcarr_push(v, (hnd)(s ? s : astr_new("")));
+}
+
+const char *astrvec_get(const arc_array *v, size_t i) {
+    return astr_cstr((const arc_str *)arcarr_get(v, i));
+}
+
+size_t astrvec_count(const arc_array *v) { return arcarr_count(v); }
+
+void astrvec_remove(arc_array *v, size_t i) {
+    hnd h = arcarr_take(v, i);
+    if (h) arc_release(h);
+}
+
+arc_flag *aflag_new(int32_t initial) {
+    arc_flag *f = arc_new_obj(arc_flag, ARC_T_FLAG);
+    arc_hooks((hnd)f, NULL, NULL); /* no children, no external resource */
+    f->value = initial;
+    return f;
+}
+
+int aflag_get(const arc_flag *f) {
+    if (!f) return 0;
+    return (int)InterlockedCompareExchange((volatile LONG *)&f->value, 0, 0);
+}
+
+void aflag_set(arc_flag *f, int32_t value) {
+    if (f) InterlockedExchange((volatile LONG *)&f->value, (LONG)value);
+}
+
+int aflag_exchange(arc_flag *f, int32_t value) {
+    if (!f) return 0;
+    return (int)InterlockedExchange((volatile LONG *)&f->value, (LONG)value);
 }
 
 /* -------------------------------------------------------------------- weak */

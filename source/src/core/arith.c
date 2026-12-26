@@ -19,17 +19,17 @@ typedef struct {
     shell *sh;
     const char *p;
     int err;
+    int assign_err; /* 变量只读/非法引用导致的写回失败 */
     int depth;
+    int quiet; /* >0：正在求值短路分支，只消费语法，不写变量、不报运行时错误 */
 } arith;
 
-/* 赋值层：识别 = += -= *= /= %= <<= >>= &= ^= |=，右侧递归求值后写回变量。
+/* 逗号层：最低优先级，依次求值各赋值表达式，结果是最后一个的值。 */
+static long long ar_comma(arith *a);
+/* 赋值层：识别 = += -= *= /= %= <<= >>= &= ^= |=，右侧按赋值层右结合求值后写回变量。
  * 赋值表达式自身的值就是写入后的新值；左值必须是变量名。
  */
 static long long ar_assign(arith *a);
-/* 赋值左值的解析：变量名或括号包住的左值，识别复合赋值运算符。
- * 非左值出现在赋值左侧时报错。
- */
-static long long ar_assign_lhs(arith *a);
 /* 三目 ?:：只求值被选中的分支，条件本身按“非 0 为真”判断。
  */
 static long long ar_ternary(arith *a);
@@ -43,7 +43,7 @@ static void ar_ws(arith *a) {
 }
 
 static void ar_fail(arith *a) {
-    a->err = 1;
+    if (!a->quiet) a->err = 1;
 }
 
 /* ---- values ---------------------------------------------------------- */
@@ -128,10 +128,16 @@ static long long ar_var_get(arith *a, const char *name, size_t len) {
 }
 
 static void ar_var_set(arith *a, const char *name, size_t len, long long v) {
+    if (a->quiet) return;
     char *nm = xstrndup(name, len);
     char buf[32];
     snprintf(buf, sizeof(buf), "%lld", v);
-    var_set(&a->sh->vars, nm, buf);
+    int rc = var_set(&a->sh->vars, nm, buf);
+    if (rc < 0) {
+        errf("winshell: %s: %s\n", nm, var_error_reason(rc));
+        ar_fail(a);
+        a->assign_err = 1;
+    }
     xfree(nm);
 }
 
@@ -140,7 +146,7 @@ static long long ar_primary(arith *a) {
     ar_ws(a);
     if (*a->p == '(') {
         a->p++;
-        long long v = ar_assign_lhs(a);
+        long long v = ar_comma(a);
         ar_ws(a);
         if (*a->p == ')') a->p++;
         else ar_fail(a);
@@ -444,8 +450,15 @@ static long long ar_land(arith *a) {
         ar_ws(a);
         if (!(a->p[0] == '&' && a->p[1] == '&')) return v;
         a->p += 2;
-        long long r = ar_bor(a);
-        v = (v && r);
+        if (!v) {
+            a->quiet++;
+            (void)ar_bor(a);
+            a->quiet--;
+            v = 0;
+        } else {
+            long long r = ar_bor(a);
+            v = r != 0;
+        }
     }
 }
 
@@ -457,8 +470,15 @@ static long long ar_lor(arith *a) {
         ar_ws(a);
         if (!(a->p[0] == '|' && a->p[1] == '|')) return v;
         a->p += 2;
-        long long r = ar_land(a);
-        v = (v || r);
+        if (v) {
+            a->quiet++;
+            (void)ar_land(a);
+            a->quiet--;
+            v = 1;
+        } else {
+            long long r = ar_land(a);
+            v = r != 0;
+        }
     }
 }
 
@@ -467,15 +487,31 @@ static long long ar_ternary(arith *a) {
     ar_ws(a);
     if (*a->p != '?') return c;
     a->p++;
-    long long t = ar_assign(a);
+    long long t = 0, f = 0;
+    if (c) {
+        t = ar_comma(a);
+        ar_ws(a);
+        if (*a->p != ':') {
+            ar_fail(a);
+            return 0;
+        }
+        a->p++;
+        a->quiet++;
+        (void)ar_assign(a); /* 跳过未选中的分支，不产生副作用 */
+        a->quiet--;
+        return t;
+    }
+    a->quiet++;
+    (void)ar_comma(a); /* 跳过选中的假分支 */
+    a->quiet--;
     ar_ws(a);
     if (*a->p != ':') {
         ar_fail(a);
         return 0;
     }
     a->p++;
-    long long f = ar_ternary(a);
-    return c ? t : f;
+    f = ar_assign(a);
+    return f;
 }
 
 /* assignment needs one token of lookahead: try `NAME op= expr`, else fall back
@@ -520,18 +556,6 @@ static long long ar_apply(const char *op, long long old, long long rhs, int *bad
 }
 
 static long long ar_assign(arith *a) {
-    long long v = ar_ternary(a);
-    ar_ws(a);
-    if (*a->p != ',') return v;
-    while (*a->p == ',') {
-        a->p++;
-        v = ar_assign(a);
-        ar_ws(a);
-    }
-    return v;
-}
-
-static long long ar_assign_lhs(arith *a) {
     /* fast path: identifier followed by an assignment operator */
     ar_ws(a);
     size_t len = 0;
@@ -541,9 +565,9 @@ static long long ar_assign_lhs(arith *a) {
         while (*after == ' ' || *after == '\t') after++;
         int adv = 0;
         const char *op = assign_op(after, &adv);
-        if (op && !(op[0] == '=' && op[1] == '=')) {
+        if (op && !(after[0] == '=' && after[1] == '=')) {
             a->p = after + adv;
-            long long rhs = ar_assign(a);
+            long long rhs = ar_assign(a); /* 右结合；不吞掉顶层逗号 */
             long long old = ar_var_get(a, nm, len);
             int bad = 0;
             long long nv = ar_apply(op, old, rhs, &bad);
@@ -552,7 +576,17 @@ static long long ar_assign_lhs(arith *a) {
             return nv;
         }
     }
-    return ar_assign(a);
+    return ar_ternary(a);
+}
+
+static long long ar_comma(arith *a) {
+    long long v = ar_assign(a);
+    for (;;) {
+        ar_ws(a);
+        if (*a->p != ',') return v;
+        a->p++;
+        v = ar_assign(a);
+    }
 }
 
 int arith_eval_depth(shell *sh, const char *text, long long *out, int depth) {
@@ -560,10 +594,12 @@ int arith_eval_depth(shell *sh, const char *text, long long *out, int depth) {
     a.sh = sh;
     a.p = text;
     a.err = 0;
+    a.assign_err = 0;
     a.depth = depth;
-    long long v = ar_assign_lhs(&a);
+    a.quiet = 0;
+    long long v = ar_comma(&a);
     ar_ws(&a);
-    if (a.err || *a.p) return -1;
+    if (a.err || *a.p) return a.assign_err ? -2 : -1;
     *out = v;
     return 0;
 }

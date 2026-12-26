@@ -18,24 +18,27 @@ src/core/pat.c       模式匹配
 src/core/arith.c     算术
 src/core/funcs.c     函数与帧
 src/core/exec.c      执行
-src/core/builtins.c  39 个内建
-src/core/registry.c  104 个 applet 注册表
+src/core/procsub.c   进程替换（命名管道）
+src/core/builtins.c  48 个内建
+src/core/registry.c  107 个 applet 注册表
 src/core/helpers.c   行处理工具
 src/core/regex.c     ERE 引擎
 src/core/ident.c     SID 映射与 umask
-src/core/man.c       143 条中文手册
+src/core/complete.c  TAB 补全候选与最长公共前缀
+src/core/man.c       156 条中文手册
 src/core/sudo.c      sudo / su 内建
 src/core/elevate.c   提权客户端
 src/wire/wire.c      协议帧
 src/daemon/winshelld.c  守护进程
 
 src/applets/fs.c  text.c  text2.c  bin.c  hash.c
-src/applets/proc.c  proc2.c  extra.c  extra2.c  extra3.c
+src/applets/proc.c  proc2.c  extra.c  extra2.c  extra3.c  fun.c
 
 assets/icon-source.png  winshell.ico  winshell.png  winshell-64.png
 assets/app.rc  daemon.rc
 scripts/make_icon.py  build.ps1  build-menu.ps1
-installer/src/main.rs  install.rs  sys.rs  build.rs
+installer/src/main.rs  install.rs  sys.rs  payload.rs  build.rs
+installer/assets/design-tokens.json  icon_rgba.bin
 tex/manual/            主文件、frontmatter、preamble 与 chapters/
 proof/WinShell/        Lean 4 通配匹配与内存管理模型及定理
 ../README.md  ../LICENSE.md

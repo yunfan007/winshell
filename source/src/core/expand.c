@@ -16,8 +16,11 @@
  * ==========================================================================*/
 #include "shell.h"
 #include <ctype.h>
+#include <limits.h>
 
 static char *expand_pattern(shell *sh, const char *text);
+static char *expand_raw(shell *sh, const char *text);
+static char *make_array_key(const char *base, long long idx);
 
 /* POSIX field splitting: the characters of $IFS decide where fields end.
  * Whitespace IFS characters (space/tab/newline) collapse into one separator and
@@ -123,7 +126,7 @@ static const char *read_param_name(const char *p, char *out, size_t cap, int *po
 static int nounset_hit(shell *sh, const char *name) {
     if (!sh->nounset) return 0;
     errf("%s: %s: unbound variable\n",
-         sh->script_name ? sh->script_name : "winshell", name);
+         sh->script_name ? astr_cstr(sh->script_name) : "winshell", name);
     sh->exit_requested = 1;
     sh->exit_code = 127;
     return 1;
@@ -133,15 +136,16 @@ static int nounset_hit(shell *sh, const char *name) {
 static char *param_value(shell *sh, const char *name, int positional) {
     if (positional) {
         long idx = strtol(name, NULL, 10);
-        if (idx == 0) return xstrdup(sh->script_name ? sh->script_name : "winshell");
-        if (idx >= 1 && (size_t)idx <= sh->args.count) return xstrdup(sh->args.items[idx - 1]);
+        if (idx == 0) return xstrdup(sh->script_name ? astr_cstr(sh->script_name) : "winshell");
+        if (idx >= 1 && (size_t)idx <= astrvec_count(sh->args))
+            return xstrdup(astrvec_get(sh->args, (size_t)idx - 1));
         return NULL;
     }
     if (name[0] && !name[1]) {
         switch (name[0]) {
         case '?': return num_str(sh->last_status);
         case '$': return num_str(sh->pid);
-        case '#': return num_str((long)sh->args.count);
+        case '#': return num_str((long)astrvec_count(sh->args));
         case '!': return num_str(sh->last_bg_pid);
         case '-': return xstrdup("hB");
         case '*':
@@ -152,9 +156,9 @@ static char *param_value(shell *sh, const char *name, int positional) {
             sb_init(&b);
             const char *ifs = var_get(&sh->vars, "IFS");
             char sep = (ifs && *ifs) ? *ifs : ((ifs && !*ifs) ? 0 : ' ');
-            for (size_t i = 0; i < sh->args.count; i++) {
+            for (size_t i = 0; i < astrvec_count(sh->args); i++) {
                 if (i && sep) sb_addc(&b, sep);
-                sb_adds(&b, sh->args.items[i]);
+                sb_adds(&b, astrvec_get(sh->args, i));
             }
             char *r = sb_steal(&b);
             sv_free(&v);
@@ -394,6 +398,283 @@ static char *op_case(const char *val, int upper, int all, const char *pat) {
 
 static size_t u8_count(const char *s, size_t n);
 
+/* 把 `arr[3]` 形式的名字拆成数组名与下标；不是这种形式时返回 0。 */
+static int arr_key_index(const char *key, const char *arr, int *idx) {
+    size_t l = strlen(arr);
+    if (strncmp(key, arr, l) != 0 || key[l] != '[') return 0;
+    char *end = NULL;
+    long v = strtol(key + l + 1, &end, 10);
+    if (!end || *end != ']' || end[1] != '\0' || v < 0) return 0;
+    *idx = (int)v;
+    return 1;
+}
+
+/* Resolve a possibly-nameref array base to the real variable name; array
+ * element scans and counts must use the target name so `${n[1]}`, `${#n[@]}`
+ * and `${!n[@]}` work through `declare -n n=arr` just like bash. */
+static const char *arr_base_name(shell *sh, const char *arr, char *buf, size_t bufsz) {
+    if (!arr || strchr(arr, '[')) return arr;
+    if (bufsz < VAR_NAME_MAX) return arr;
+    char resolved[VAR_NAME_MAX];
+    if (var_resolve_name(&sh->vars, arr, resolved, sizeof resolved) == 0) {
+        snprintf(buf, bufsz, "%s", resolved);
+        return buf;
+    }
+    return arr;
+}
+
+static int arr_count(shell *sh, const char *arr) {
+    char rb[VAR_NAME_MAX];
+    arr = arr_base_name(sh, arr, rb, sizeof rb);
+    int kind = var_array_kind(&sh->vars, arr);
+    int n = 0;
+    size_t bl = strlen(arr);
+    for (size_t i = 0; i < sh->vars.count; i++) {
+        const char *vn = astr_cstr(sh->vars.items[i]->name);
+        size_t vl = strlen(vn);
+        if (kind == 2) {
+            if (vl > bl + 2 && strncmp(vn, arr, bl) == 0 && vn[bl] == '[' && vn[vl - 1] == ']')
+                n++;
+            continue;
+        }
+        int idx;
+        if (arr_key_index(vn, arr, &idx)) n++;
+    }
+    return n;
+}
+
+/* 关联数组键：先展开 $var 等，再去掉一层配对引号（用于 ${a[key]} / ${a["x y"]}）。 */
+static char *assoc_key_from_sub(shell *sh, const char *sub) {
+    if (!sub) return xstrdup("");
+    size_t sl = strlen(sub);
+    if (sl >= 2 && sub[0] == '\'' && sub[sl - 1] == '\'')
+        return xstrndup(sub + 1, sl - 2);
+    if (sl >= 2 && sub[0] == '"' && sub[sl - 1] == '"') {
+        char *inner = xstrndup(sub + 1, sl - 2);
+        char *r = expand_raw(sh, inner);
+        xfree(inner);
+        return r ? r : xstrdup("");
+    }
+    char *raw = expand_raw(sh, sub);
+    return raw ? raw : xstrdup("");
+}
+
+static char *make_array_key_str(const char *base, const char *key) {
+    size_t n = strlen(base) + strlen(key) + 3;
+    char *k = (char *)xmalloc(n);
+    snprintf(k, n, "%s[%s]", base, key);
+    return k;
+}
+
+static const char *find_subscript_close(const char *p) {
+    if (!p || *p != '[') return NULL;
+    char quote = 0;
+    for (p++; *p; p++) {
+        if (quote) {
+            if (*p == quote) quote = 0;
+            continue;
+        }
+        if (*p == '\\' && p[1]) { p++; continue; }
+        if (*p == '\'' || *p == '"') { quote = *p; continue; }
+        if (*p == ']') return p;
+    }
+    return NULL;
+}
+
+/* Evaluate an indexed-array subscript expression (bash: subscripts are
+ * arithmetic expressions, so `${a[i]}`, `${a[$i]}`, `${a[i+1]}` all work).
+ * Returns 1 and stores the possibly-negative evaluated index on success. */
+static int arr_eval_subscript(shell *sh, const char *sub, long long *out) {
+    if (!sh || !sub || !*sub) return 0;
+    /* Subscript arithmetic first undergoes the normal shell expansions, so
+       `${a[$((i+1))]}` and `${a[$i]}` behave like bash; bare arithmetic such
+       as `${a[i+1]}` is left untouched by expansion and evaluated directly. */
+    char *ex = expand_raw(sh, sub);
+    int rc = ex ? arith_eval(sh, ex, out) : -1;
+    if (ex) xfree(ex);
+    return rc == 0;
+}
+
+/* Collect the subscripts of `arr` in ascending numeric order (used by
+ * `${!arr[@]}` / `${!arr[*]}`). */
+static void arr_keys_list(shell *sh, const char *arr, strvec *out) {
+    char rb[VAR_NAME_MAX];
+    arr = arr_base_name(sh, arr, rb, sizeof rb);
+    int kind = var_array_kind(&sh->vars, arr);
+    size_t bl = strlen(arr);
+    if (kind == 2) {
+        strvec keys;
+        sv_init(&keys);
+        for (size_t i = 0; i < sh->vars.count; i++) {
+            const char *vn = astr_cstr(sh->vars.items[i]->name);
+            size_t vl = strlen(vn);
+            if (vl <= bl + 2 || strncmp(vn, arr, bl) != 0 || vn[bl] != '[' || vn[vl - 1] != ']')
+                continue;
+            char *k = xstrndup(vn + bl + 1, vl - bl - 2);
+            sv_push(&keys, k);
+            xfree(k);
+        }
+        for (size_t i = 1; i < keys.count; i++) {
+            char *key = keys.items[i];
+            size_t j = i;
+            while (j > 0 && strcmp(keys.items[j - 1], key) > 0) {
+                keys.items[j] = keys.items[j - 1];
+                j--;
+            }
+            keys.items[j] = key;
+        }
+        for (size_t i = 0; i < keys.count; i++) sv_push(out, keys.items[i]);
+        sv_free(&keys);
+        return;
+    }
+    int n = 0, cap = 0;
+    int *keys = NULL;
+    for (size_t i = 0; i < sh->vars.count; i++) {
+        int idx;
+        if (!arr_key_index(astr_cstr(sh->vars.items[i]->name), arr, &idx)) continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 8;
+            keys = (int *)xrealloc(keys, (size_t)cap * sizeof(int));
+        }
+        keys[n++] = idx;
+    }
+    for (int i = 1; i < n; i++) {
+        int key = keys[i];
+        int j = i;
+        while (j > 0 && keys[j - 1] > key) {
+            keys[j] = keys[j - 1];
+            j--;
+        }
+        keys[j] = key;
+    }
+    for (int i = 0; i < n; i++) {
+        char nb[32];
+        snprintf(nb, sizeof nb, "%d", keys[i]);
+        sv_push(out, nb);
+    }
+    if (keys) xfree(keys);
+}
+
+static char *arr_keys_joined(shell *sh, const char *arr) {
+    strvec keys;
+    sv_init(&keys);
+    arr_keys_list(sh, arr, &keys);
+    strbuf b;
+    sb_init(&b);
+    for (size_t i = 0; i < keys.count; i++) {
+        if (i) sb_addc(&b, ' ');
+        sb_adds(&b, keys.items[i]);
+    }
+    sv_free(&keys);
+    return sb_steal(&b);
+}
+
+static char *arr_get_value(shell *sh, const char *arr, const char *sub) {
+    char rb[VAR_NAME_MAX];
+    arr = arr_base_name(sh, arr, rb, sizeof rb);
+    int kind = var_array_kind(&sh->vars, arr);
+    if (kind == 2) {
+        if (strcmp(sub, "@") == 0 || strcmp(sub, "*") == 0) {
+            strvec keys;
+            sv_init(&keys);
+            arr_keys_list(sh, arr, &keys);
+            strbuf b;
+            sb_init(&b);
+            for (size_t i = 0; i < keys.count; i++) {
+                char *key = make_array_key_str(arr, keys.items[i]);
+                const char *v = var_get(&sh->vars, key);
+                xfree(key);
+                if (!v) continue;
+                if (i) sb_addc(&b, ' ');
+                sb_adds(&b, v);
+            }
+            sv_free(&keys);
+            return sb_steal(&b);
+        }
+        char *key = assoc_key_from_sub(sh, sub);
+        char *full = make_array_key_str(arr, key);
+        xfree(key);
+        const char *v = var_get(&sh->vars, full);
+        char *r = v ? xstrdup(v) : NULL;
+        xfree(full);
+        return r;
+    }
+    if (strcmp(sub, "@") == 0 || strcmp(sub, "*") == 0) {
+        int max = -1;
+        for (size_t i = 0; i < sh->vars.count; i++) {
+            int idx;
+            if (arr_key_index(astr_cstr(sh->vars.items[i]->name), arr, &idx) && idx > max) max = idx;
+        }
+        strbuf b;
+        sb_init(&b);
+        int first = 1;
+        for (int i = 0; i <= max; i++) {
+            char key[192];
+            snprintf(key, sizeof key, "%s[%d]", arr, i);
+            const char *v = var_get(&sh->vars, key);
+            if (!v) continue;
+            if (!first) sb_addc(&b, ' ');
+            sb_adds(&b, v);
+            first = 0;
+        }
+        return sb_steal(&b);
+    }
+    long long idx = 0;
+    if (!arr_eval_subscript(sh, sub, &idx)) return NULL;
+    if (idx < 0) {
+        int max = -1;
+        for (size_t i = 0; i < sh->vars.count; i++) {
+            int k;
+            if (arr_key_index(astr_cstr(sh->vars.items[i]->name), arr, &k) && k > max) max = k;
+        }
+        idx = (long long)max + 1 + idx;
+        if (idx < 0) return NULL;
+    }
+    if (idx > INT_MAX) return NULL;
+    char key[192];
+    snprintf(key, sizeof key, "%s[%lld]", arr, idx);
+    const char *v = var_get(&sh->vars, key);
+    return v ? xstrdup(v) : NULL;
+}
+
+static int arr_max_index(shell *sh, const char *arr) {
+    char rb[VAR_NAME_MAX];
+    arr = arr_base_name(sh, arr, rb, sizeof rb);
+    int max = -1;
+    for (size_t i = 0; i < sh->vars.count; i++) {
+        int idx;
+        if (arr_key_index(astr_cstr(sh->vars.items[i]->name), arr, &idx) && idx > max) max = idx;
+    }
+    return max;
+}
+
+/* Append every assigned element of `arr` in ascending index order (holes in
+   sparse arrays are skipped, like bash's "${arr[@]}"). */
+static void arr_values(shell *sh, const char *arr, strvec *out) {
+    char rb[VAR_NAME_MAX];
+    arr = arr_base_name(sh, arr, rb, sizeof rb);
+    if (var_array_kind(&sh->vars, arr) == 2) {
+        strvec keys;
+        sv_init(&keys);
+        arr_keys_list(sh, arr, &keys);
+        for (size_t i = 0; i < keys.count; i++) {
+            char *full = make_array_key_str(arr, keys.items[i]);
+            const char *v = var_get(&sh->vars, full);
+            xfree(full);
+            if (v) sv_push(out, v);
+        }
+        sv_free(&keys);
+        return;
+    }
+    int max = arr_max_index(sh, arr);
+    for (int i = 0; i <= max; i++) {
+        char key[192];
+        snprintf(key, sizeof key, "%s[%d]", arr, i);
+        const char *v = var_get(&sh->vars, key);
+        if (v) sv_push(out, v);
+    }
+}
+
 /* ${...} 的总入口，按内容分流：
  *   ${#v}            长度（按 UTF-8 码点）
  *   ${v:-x} ${v:=x} ${v:?x} ${v:+x}   默认值/赋值/报错/替代，带 : 时“空也算未设置”
@@ -408,14 +689,27 @@ static char *param_brace(shell *sh, const char *inner) {
     const char *p = inner;
     if (*p == '#') {
         /* ${#} is $#, ${#name} is the length */
-        if (!p[1]) return num_str((long)sh->args.count);
+        if (!p[1]) return num_str((long)astrvec_count(sh->args));
         /* ${#@} and ${#*} count the positional parameters, not the length of
            their joined text (bash: 2 for `set -- a bb`). */
-        if ((p[1] == '@' || p[1] == '*') && !p[2]) return num_str((long)sh->args.count);
+        if ((p[1] == '@' || p[1] == '*') && !p[2]) return num_str((long)astrvec_count(sh->args));
         char name[128];
         int pos = 0;
         const char *q = read_param_name(p + 1, name, sizeof(name), &pos);
         if (!*name) return xstrdup("");
+        if (*q == '[') {
+            const char *close = find_subscript_close(q);
+            if (close && close[1] == '\0') {
+                if (close == q + 2 && (q[1] == '@' || q[1] == '*'))
+                    return num_str((long)arr_count(sh, name));
+                char *sub = xstrndup(q + 1, (size_t)(close - q - 1));
+                char *av = arr_get_value(sh, name, sub);
+                xfree(sub);
+                long n = av ? (long)u8_count(av, strlen(av)) : 0;
+                if (av) xfree(av);
+                return num_str(n);
+            }
+        }
         if (*q && *q != '}' && *q != ':') { /* ${#v} with more text is ${v#pat} etc. */
             /* fall through to the operator parser below */
         } else {
@@ -440,7 +734,7 @@ static char *param_brace(shell *sh, const char *inner) {
             sv_init(&names);
             size_t plen = strlen(iname);
             for (size_t i = 0; i < sh->vars.count; i++) {
-                const char *n = sh->vars.items[i].name;
+                const char *n = astr_cstr(sh->vars.items[i]->name);
                 if (strncmp(n, iname, plen) == 0) sv_push(&names, n);
             }
             for (size_t i = 1; i < names.count; i++) {
@@ -461,7 +755,15 @@ static char *param_brace(shell *sh, const char *inner) {
             sv_free(&names);
             return sb_steal(&b);
         }
+        /* `${!arr[@]}` / `${!arr[*]}`: subscripts of the indexed array. */
+        if (*iname && iq[0] == '[' && (iq[1] == '@' || iq[1] == '*') && iq[2] == ']' && !iq[3])
+            return arr_keys_joined(sh, iname);
         if (*iname && !*iq) {
+            /* `${!ref}` 在 ref 是 nameref 时返回引用目标名本身，而不是再取值。 */
+            if (var_is_nameref(&sh->vars, iname)) {
+                const char *raw = var_get_raw(&sh->vars, iname);
+                return xstrdup(raw ? raw : "");
+            }
             char *ind = param_value(sh, iname, ipos);
             char *r = NULL;
             if (ind) {
@@ -477,8 +779,39 @@ static char *param_brace(shell *sh, const char *inner) {
     int pos = 0;
     const char *q = read_param_name(p, name, sizeof(name), &pos);
     if (!*name) return xstrdup("");
-    char *val = param_value(sh, name, pos);
-    int unset = (val == NULL);
+    char *val;
+    int unset;
+    char *arr_assign_key = NULL;
+    if (*q == '[') {
+        const char *close = find_subscript_close(q);
+        if (!close) return xstrdup("");
+        char *sub = xstrndup(q + 1, (size_t)(close - q - 1));
+        val = arr_get_value(sh, name, sub);
+        const char *rest = close + 1;
+        /* `${a[idx]:=v}` / `${a[idx]=v}`: resolve the canonical element key so
+           the assignment writes the same slot that the read addresses. */
+        if ((*rest == '=' || (rest[0] == ':' && rest[1] == '=')) &&
+            strcmp(sub, "@") != 0 && strcmp(sub, "*") != 0) {
+            if (var_array_kind(&sh->vars, name) == 2) {
+                char *k = assoc_key_from_sub(sh, sub);
+                arr_assign_key = make_array_key_str(name, k);
+                xfree(k);
+            } else {
+                long long idx = 0;
+                if (arr_eval_subscript(sh, sub, &idx)) {
+                    if (idx < 0) idx = (long long)arr_max_index(sh, name) + 1 + idx;
+                    if (idx >= 0 && idx <= INT_MAX) arr_assign_key = make_array_key(name, idx);
+                }
+            }
+        }
+        xfree(sub);
+        unset = (val == NULL);
+        q = close + 1;
+        pos = 1;
+    } else {
+        val = param_value(sh, name, pos);
+        unset = (val == NULL);
+    }
 
     if (!*q) {
         if (unset) nounset_hit(sh, name);
@@ -510,7 +843,22 @@ static char *param_brace(shell *sh, const char *inner) {
     case '=':
         if (is_unset_or_null || (!colon && unset)) {
             result = expand_raw(sh, op + 1);
-            if (!pos && valid_name(name)) var_set(&sh->vars, name, result);
+            const char *target = arr_assign_key ? arr_assign_key : name;
+            if (arr_assign_key || (!pos && valid_name(name))) {
+                int rc = shell_var_assign(sh, target, result, 0, 0);
+                if (rc < 0) {
+                    errf("winshell: %s: %s\n", target, var_error_reason(rc));
+                    if (!sh->interactive) {
+                        sh->exit_requested = 1;
+                        sh->exit_code = 1;
+                    }
+                } else {
+                    /* 整数/大小写属性会把赋值归一化，展开结果要返回写入后的值。 */
+                    const char *stored = var_get(&sh->vars, target);
+                    xfree(result);
+                    result = xstrdup(stored ? stored : "");
+                }
+            }
         } else {
             result = xstrdup(val ? val : "");
         }
@@ -522,7 +870,7 @@ static char *param_brace(shell *sh, const char *inner) {
     case '?':
         if (is_unset_or_null || (!colon && unset)) {
             char *msg = expand_raw(sh, op + 1);
-            errf("%s: %s: %s\n", sh->script_name ? sh->script_name : "winshell", name,
+            errf("%s: %s: %s\n", sh->script_name ? astr_cstr(sh->script_name) : "winshell", name,
                  (msg && *msg) ? msg : "parameter null or not set");
             if (msg) xfree(msg);
             sh->exit_requested = 1;
@@ -551,7 +899,7 @@ static char *param_brace(shell *sh, const char *inner) {
             if (endp && *endp == ':') {
                 cnt = strtol(endp + 1, NULL, 10);
             }
-            long n = (long)sh->args.count;
+            long n = (long)astrvec_count(sh->args);
             if (off < 0) off = n + off + 1;
             if (off < 1) off = 1;
             long start = off - 1;
@@ -563,7 +911,7 @@ static char *param_brace(shell *sh, const char *inner) {
             int first = 1;
             for (long i = start; i < stop; i++) {
                 if (!first) sb_addc(&b, ' ');
-                sb_adds(&b, sh->args.items[i]);
+                sb_adds(&b, astrvec_get(sh->args, (size_t)i));
                 first = 0;
             }
             result = sb_steal(&b);
@@ -606,6 +954,7 @@ static char *param_brace(shell *sh, const char *inner) {
         break;
     }
     if (val) xfree(val);
+    if (arr_assign_key) xfree(arr_assign_key);
     return result ? result : xstrdup("");
 }
 
@@ -674,6 +1023,7 @@ static char *expand_raw_ex(shell *sh, const char *text, int keep_escapes) {
                 sb_adds(&b, buf);
             } else {
                 errf("winshell: %s: arithmetic syntax error\n", expr);
+                if (!sh->interactive) { sh->exit_requested = 1; sh->exit_code = 1; }
             }
             xfree(expr);
             p = (*q == ')') ? q + 2 : q;
@@ -754,6 +1104,27 @@ char *param_expand_text(shell *sh, const char *text) {
  * 截断（C 字符串无法承载）。
  */
 
+/* `$(<file)` 是 Bash 的读文件特例：整段只有一个输入重定向，直接按
+ * `cat <file` 执行即可（不带命令的单独重定向本来不会产生输出）。 */
+static int cmdsub_file_redirect(const char *text, char **cmd_out) {
+    const char *s = text;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (*s != '<' || s[1] == '<' || s[1] == '>') return 0;
+    for (const char *p = s + 1; *p; p++) {
+        if (*p == '\n' || *p == ';' || *p == '&' || *p == '|' || *p == '>' || *p == '`')
+            return 0;
+    }
+    const char *end = s + strlen(s);
+    while (end > s && isspace((unsigned char)end[-1])) end--;
+    if (end <= s + 1) return 0;
+    strbuf b;
+    sb_init(&b);
+    sb_adds(&b, "cat ");
+    sb_add(&b, s, (size_t)(end - s));
+    *cmd_out = sb_steal(&b);
+    return 1;
+}
+
 int shell_capture(shell *sh, const char *text, char **out) {
     wchar_t tmpdir[MAX_PATH + 1];
     wchar_t tmpfile[MAX_PATH + 1];
@@ -816,41 +1187,334 @@ static word *word_suffix(word *w, size_t cut) {
     int first = 1;
     for (wseg *s = w->segs; s; s = s->next) {
         if (first) {
-            size_t len = s->text ? strlen(s->text) : 0;
+            const char *st = s->text ? astr_cstr(s->text) : NULL;
+            size_t len = st ? strlen(st) : 0;
             if (s->kind == SEG_LIT && cut < len)
-                word_add_lit(nw, s->text + cut, len - cut, s->quoted);
+                word_add_lit(nw, st + cut, len - cut, s->quoted);
             else if (s->kind != SEG_LIT && cut == 0)
-                word_add_seg(nw, s->kind, s->text, s->quoted);
+                word_add_seg(nw, s->kind, st, s->quoted);
             first = 0;
             continue;
         }
-        word_add_seg(nw, s->kind, s->text, s->quoted);
+        word_add_seg(nw, s->kind, s->text ? astr_cstr(s->text) : NULL, s->quoted);
     }
     return nw;
 }
 
-/* 解析 NAME=value 形式的赋值词。NAME 必须是合法标识符；本项目不实现
- * 数组，`a[0]=x` 会被当作普通命令而不是赋值。
- * 赋值右侧不做字段切分与 glob，但要做波浪号、参数、命令、算术展开，
- * 且展开结果中的空格必须原样保留——因此这里用 expand_word_single。
+/* Build a word from the suffix of one segment onward (preserving segment
+ * kinds/quoted flags).  Used to expand assignment RHS after `=` or `]=`. */
+static word *word_tail_from(word *w, wseg *from, size_t off) {
+    word *nw = word_new();
+    if (from) {
+        if (from->kind == SEG_LIT && from->text) {
+            const char *t = astr_cstr(from->text);
+            size_t len = strlen(t);
+            if (off < len) word_add_lit(nw, t + off, len - off, from->quoted);
+        } else if (from->kind != SEG_LIT && off == 0) {
+            word_add_seg(nw, from->kind, from->text ? astr_cstr(from->text) : NULL, from->quoted);
+        }
+        for (wseg *s = from->next; s; s = s->next)
+            word_add_seg(nw, s->kind, s->text ? astr_cstr(s->text) : NULL, s->quoted);
+    }
+    return nw;
+}
+
+/* Build the word inside `[...]` when the subscript spans multiple segments
+ * (for example `a[$i+1]=v`: LIT "a[" + PARAM "i" + LIT "+1]=v"). */
+static word *word_bracket_slice(word *w, wseg *first, wseg *close_seg, size_t close_off) {
+    (void)w;
+    word *nw = word_new();
+    const char *ft = first->text ? astr_cstr(first->text) : "";
+    size_t fl = strlen(ft);
+    const char *br = strchr(ft, '[');
+    size_t bpos = br ? (size_t)(br - ft) + 1 : 0;
+    if (close_seg == first) {
+        if (close_off > bpos) word_add_lit(nw, ft + bpos, close_off - bpos, first->quoted);
+    } else {
+        size_t start = br ? bpos : fl;
+        if (fl > start) word_add_lit(nw, ft + start, fl - start, first->quoted);
+        for (wseg *s = first->next; s && s != close_seg; s = s->next)
+            word_add_seg(nw, s->kind, s->text ? astr_cstr(s->text) : NULL, s->quoted);
+        if (close_seg && close_seg->kind == SEG_LIT && close_seg->text && close_off > 0)
+            word_add_lit(nw, astr_cstr(close_seg->text), close_off, close_seg->quoted);
+    }
+    return nw;
+}
+
+/* Locate the closing `]=` / `]+=` of an assignment word whose LHS subscript
+ * contains expansions (so the whole LHS is not a single literal segment).
+ * Returns 1 and fills outputs when found. */
+static int scan_dynamic_lhs(word *w, size_t *blen, wseg **close_seg,
+                            size_t *close_off, int *append) {
+    if (!w || !w->segs || w->segs->kind != SEG_LIT || w->segs->quoted || !w->segs->text)
+        return 0;
+    const char *s0 = astr_cstr(w->segs->text);
+    if (!s0 || !(isalpha((unsigned char)s0[0]) || s0[0] == '_')) return 0;
+    size_t i = 1;
+    while (isalnum((unsigned char)s0[i]) || s0[i] == '_') i++;
+    if (s0[i] != '[') return 0;
+    if (strchr(s0, '=')) return 0; /* fully literal LHS goes through assign_lhs_parse */
+    for (wseg *s = w->segs; s; s = s->next) {
+        if (s->kind != SEG_LIT || !s->text) continue;
+        const char *t = astr_cstr(s->text);
+        size_t p = (s == w->segs) ? i + 1 : 0;
+        for (; t[p]; p++) {
+            if (t[p] != ']') continue;
+            if (t[p + 1] == '=') {
+                *blen = i;
+                *close_seg = s;
+                *close_off = p;
+                *append = 0;
+                return 1;
+            }
+            if (t[p + 1] == '+' && t[p + 2] == '=') {
+                *blen = i;
+                *close_seg = s;
+                *close_off = p;
+                *append = 1;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int assign_word_is_assignment(word *w) {
+    if (!w || !w->segs || w->segs->kind != SEG_LIT || w->segs->quoted || !w->segs->text)
+        return 0;
+    const char *s0 = astr_cstr(w->segs->text);
+    const char *eq = strchr(s0, '=');
+    if (eq && eq != s0) return assign_lhs_parse(s0, (size_t)(eq - s0), NULL, NULL, NULL);
+    size_t bl = 0;
+    wseg *cs = NULL;
+    size_t co = 0;
+    int app = 0;
+    return scan_dynamic_lhs(w, &bl, &cs, &co, &app);
+}
+
+static char *make_array_key(const char *base, long long idx) {
+    char nb[32];
+    snprintf(nb, sizeof nb, "%lld", idx);
+    size_t n = strlen(base) + strlen(nb) + 3;
+    char *k = (char *)xmalloc(n);
+    snprintf(k, n, "%s[%s]", base, nb);
+    return k;
+}
+
+/* 解析 NAME=value / NAME[idx]=value / NAME+=value 形式的赋值词。支持字面量
+ * 下标和含展开的动态下标（`a[$i]=x`、`a[i+1]+=x`）；复合字面量元素还支持
+ * 显式 `[idx]=value`。赋值右侧不做字段切分与 glob，但要做波浪号、参数、
+ * 命令、算术展开——因此这里用 expand_word_single。
  * 返回 1 表示确实是赋值，0 表示不是（调用方按普通命令处理）。
  */
-int expand_assign(shell *sh, word *w, char **name, char **value) {
-    if (!w->segs || w->segs->kind != SEG_LIT || !w->segs->text) return -1;
-    const char *eq = strchr(w->segs->text, '=');
-    if (!eq) return -1;
-    size_t nlen = (size_t)(eq - w->segs->text);
-    char *nm = xstrndup(w->segs->text, nlen);
+int assign_lhs_parse(const char *lhs, size_t len, char **base, char **sub, int *append) {
+    if (append) *append = 0;
+    if (!lhs || len == 0) return 0;
+    if (lhs[len - 1] == '+') {
+        if (append) *append = 1;
+        len--;
+    }
+    if (len == 0) return 0;
+    const char *lb = memchr(lhs, '[', len);
+    size_t nlen;
+    if (lb) {
+        if (lhs[len - 1] != ']' || lb == lhs) return 0;
+        nlen = (size_t)(lb - lhs);
+        if (len <= nlen + 2) return 0; /* empty subscript */
+        for (const char *q = lb + 1; q < lhs + len - 1; q++)
+            if (*q == '[') return 0;
+    } else {
+        nlen = len;
+    }
+    char *nm = xstrndup(lhs, nlen);
     if (!valid_name(nm)) {
         xfree(nm);
-        return -1;
+        return 0;
     }
-    word *suf = word_suffix(w, nlen + 1);
+    if (base) *base = nm;
+    else xfree(nm);
+    if (lb) {
+        char *sb = xstrndup(lb + 1, len - nlen - 2);
+        if (sub) *sub = sb;
+        else xfree(sb);
+    } else if (sub) {
+        *sub = NULL;
+    }
+    return 1;
+}
+
+/* Parse an assignment word (scalar, append, array element or compound array
+   literal).  Returns 0 on success and hands the caller owned strings; the
+   caller initializes `elems` and `ekeys` (parallel element subscripts; an
+   empty key means the next automatic index). */
+int expand_assign_ex(shell *sh, word *w, char **name, char **value, int *append,
+                     int *is_array, strvec *elems, strvec *ekeys) {
+    if (!sh || !w || !name || !value || !append || !is_array || !elems) return -1;
+    *name = NULL;
+    *value = NULL;
+    *append = 0;
+    *is_array = 0;
+    if (!w->segs || w->segs->kind != SEG_LIT || !w->segs->text) return -1;
+    const char *seg_text = astr_cstr(w->segs->text);
+    const char *eq = strchr(seg_text, '=');
+    if (!eq) {
+        /* Dynamically expanded subscript: a[$i]=x / a[$i+1]+=x */
+        size_t bl = 0, co = 0;
+        wseg *cs = NULL;
+        int app = 0;
+        if (!scan_dynamic_lhs(w, &bl, &cs, &co, &app)) return -1;
+        char *base = xstrndup(seg_text, bl);
+        word *kw = word_bracket_slice(w, w->segs, cs, co);
+        char *subtxt = expand_word_single(sh, kw);
+        word_free(kw);
+        int akind = var_array_kind(&sh->vars, base);
+        if (akind == 2) {
+            word *vf = word_tail_from(w, cs, co + (app ? 3 : 2));
+            char *val = expand_word_single(sh, vf);
+            word_free(vf);
+            char *key = make_array_key_str(base, subtxt ? subtxt : "");
+            xfree(subtxt);
+            xfree(base);
+            *name = key;
+            *value = val ? val : xstrdup("");
+            if (!val) xfree(val);
+            *append = app;
+            *is_array = 0;
+            return 0;
+        }
+        long long idx = 0;
+        if (!subtxt || arith_eval(sh, subtxt, &idx) != 0) {
+            errf("winshell: %s: syntax error in array index\n", subtxt ? subtxt : "");
+            xfree(subtxt);
+            xfree(base);
+            return -1;
+        }
+        if (idx < 0) {
+            idx = (long long)arr_max_index(sh, base) + 1 + idx;
+            if (idx < 0) {
+                xfree(subtxt);
+                xfree(base);
+                return -1;
+            }
+        }
+        xfree(subtxt);
+        word *vf = word_tail_from(w, cs, co + (app ? 3 : 2));
+        char *val = expand_word_single(sh, vf);
+        word_free(vf);
+        char *key = make_array_key(base, idx);
+        xfree(base);
+        *name = key;
+        *value = val ? val : xstrdup("");
+        if (!val) xfree(val);
+        *append = app;
+        *is_array = 0;
+        return 0;
+    }
+    char *base = NULL, *sub = NULL;
+    int app = 0;
+    if (!assign_lhs_parse(seg_text, (size_t)(eq - seg_text), &base, &sub, &app)) return -1;
+    if (w->arr_lit) {
+        if (sub || eq[1] != '\0') {
+            xfree(base);
+            xfree(sub);
+            return -1;
+        }
+        int akind = var_array_kind(&sh->vars, base);
+        for (word *ew = w->arr_elems; ew; ew = ew->next) {
+            char *ks = NULL;
+            if (ew->arr_key) {
+                char *kt = expand_word_single(sh, ew->arr_key);
+                if (akind == 2) {
+                    ks = kt ? kt : xstrdup("");
+                    kt = NULL;
+                } else {
+                    long long idx = 0;
+                    if (!kt || arith_eval(sh, kt, &idx) != 0 || idx < 0 || idx > INT_MAX) {
+                        errf("winshell: %s: bad array subscript\n", kt ? kt : "");
+                        xfree(kt);
+                        xfree(base);
+                        return -1;
+                    }
+                    char nb[32];
+                    snprintf(nb, sizeof nb, "%lld", idx);
+                    ks = xstrdup(nb);
+                    xfree(kt);
+                }
+            }
+            if (ks) {
+                char *v = expand_word_single(sh, ew);
+                sv_push(elems, v ? v : "");
+                if (ekeys) sv_push(ekeys, ks);
+                xfree(v);
+                xfree(ks);
+            } else {
+                strvec one;
+                sv_init(&one);
+                expand_word(sh, ew, &one);
+                for (size_t k = 0; k < one.count; k++) {
+                    sv_push(elems, one.items[k]);
+                    if (ekeys) sv_push(ekeys, "");
+                }
+                sv_free(&one);
+            }
+        }
+        *name = base;
+        *append = app;
+        *is_array = 1;
+        return 0;
+    }
+    word *suf = word_suffix(w, (size_t)(eq - seg_text) + 1);
     char *val = expand_word_single(sh, suf);
     word_free(suf);
-    *name = nm;
+    char *key = base;
+    if (sub) {
+        if (var_array_kind(&sh->vars, base) == 2) {
+            char *k = assoc_key_from_sub(sh, sub);
+            key = make_array_key_str(base, k);
+            xfree(k);
+            xfree(base);
+        } else {
+            long long idx = 0;
+            if (arith_eval(sh, sub, &idx) != 0) {
+                errf("winshell: %s: syntax error in array index\n", sub);
+                xfree(base);
+                xfree(sub);
+                xfree(val);
+                return -1;
+            }
+            if (idx < 0) {
+                idx = (long long)arr_max_index(sh, base) + 1 + idx;
+                if (idx < 0) {
+                    xfree(base);
+                    xfree(sub);
+                    xfree(val);
+                    return -1;
+                }
+            }
+            key = make_array_key(base, idx);
+            xfree(base);
+        }
+    }
+    xfree(sub);
+    *name = key;
     *value = val;
+    *append = app;
+    *is_array = 0;
     return 0;
+}
+
+int expand_assign(shell *sh, word *w, char **name, char **value) {
+    int append = 0, is_array = 0;
+    strvec elems;
+    sv_init(&elems);
+    int rc = expand_assign_ex(sh, w, name, value, &append, &is_array, &elems, NULL);
+    if (rc == 0 && is_array) {
+        xfree(*name);
+        *name = NULL;
+        rc = -1;
+    }
+    sv_free(&elems);
+    return rc;
 }
 
 /* 把一个 word 展开成若干字段，是“引号语义”的最终裁判：
@@ -876,12 +1540,14 @@ static int expand_word_flags(shell *sh, word *w, strvec *out, int no_split) {
 
     for (wseg *s = w->segs; s; s = s->next) {
         switch (s->kind) {
-        case SEG_LIT:
+        case SEG_LIT: {
+            const char *st = astr_cstr(s->text);
             if (s->quoted) keep_empty = 1;
-            else if (s->text && strpbrk(s->text, "*?[")) glob_ok = 1;
-            if (s->text) sb_adds(&cur, s->text);
+            else if (s->text && strpbrk(st, "*?[")) glob_ok = 1;
+            if (s->text) sb_adds(&cur, st);
             started = 1;
             break;
+        }
         case SEG_TILDE: {
             const char *h = var_get(&sh->vars, "HOME");
             if (!h) h = var_get(&sh->vars, "USERPROFILE");
@@ -890,39 +1556,126 @@ static int expand_word_flags(shell *sh, word *w, strvec *out, int no_split) {
             break;
         }
         case SEG_PARAM: {
-            if (!strcmp(s->text, "@") || !strcmp(s->text, "*")) {
-                int star = (s->text[0] == '*');
-                if (sh->args.count == 0) {
+            const char *ptxt = astr_cstr(s->text);
+            size_t nargs = astrvec_count(sh->args);
+            /* "${arr[@]}" / "${arr[*]}" expand as an array, not as one
+               space-joined string.  Quoted @ yields one field per element;
+               quoted * joins with the first IFS character; unquoted forms are
+               split and globbed element by element. */
+            if (ptxt[0] == '{') {
+                /* `${!arr[@]}` / `${!arr[*]}` expand as an array of subscripts,
+                   with the same quoting/joining rules as `${arr[@]}`. */
+                if (ptxt[1] == '!') {
+                    char kname[128];
+                    int kpos = 0;
+                    const char *kq = read_param_name(ptxt + 2, kname, sizeof(kname), &kpos);
+                    if (*kname && kq[0] == '[' && (kq[1] == '@' || kq[1] == '*') &&
+                        kq[2] == ']' && kq[3] == '}' && kq[4] == '\0') {
+                        strvec kv;
+                        sv_init(&kv);
+                        arr_keys_list(sh, kname, &kv);
+                        int star = kq[1] == '*';
+                        if (s->quoted && star) {
+                            if (kv.count == 0) {
+                                keep_empty = 1;
+                            } else {
+                                const char *ifs = ifs_string(sh);
+                                char sep = *ifs ? *ifs : 0;
+                                for (size_t i = 0; i < kv.count; i++) {
+                                    if (i && sep) sb_addc(&cur, sep);
+                                    sb_adds(&cur, kv.items[i]);
+                                }
+                                started = 1;
+                            }
+                        } else {
+                            for (size_t i = 0; i < kv.count; i++) {
+                                if (i) flush_cur(&cur, &res, &started);
+                                const char *v = kv.items[i];
+                                if (s->quoted || no_split) {
+                                    sb_adds(&cur, v);
+                                    started = 1;
+                                } else {
+                                    add_fields(&cur, &res, &started, v, ifs_string(sh));
+                                }
+                            }
+                        }
+                        sv_free(&kv);
+                        break;
+                    }
+                }
+                char aname[128];
+                int apos = 0;
+                const char *aq = read_param_name(ptxt + 1, aname, sizeof(aname), &apos);
+                if (*aname && *aq == '[') {
+                    const char *close = strchr(aq + 1, ']');
+                    if (close && close == aq + 2 && close[1] == '}' && close[2] == '\0' &&
+                        (aq[1] == '@' || aq[1] == '*')) {
+                        strvec av;
+                        sv_init(&av);
+                        arr_values(sh, aname, &av);
+                        int star = aq[1] == '*';
+                        if (s->quoted && star) {
+                            if (av.count == 0) {
+                                keep_empty = 1;
+                            } else {
+                                const char *ifs = ifs_string(sh);
+                                char sep = *ifs ? *ifs : 0;
+                                for (size_t i = 0; i < av.count; i++) {
+                                    if (i && sep) sb_addc(&cur, sep);
+                                    sb_adds(&cur, av.items[i]);
+                                }
+                                started = 1;
+                            }
+                        } else {
+                            for (size_t i = 0; i < av.count; i++) {
+                                if (i) flush_cur(&cur, &res, &started);
+                                const char *v = av.items[i];
+                                if (s->quoted || no_split) {
+                                    sb_adds(&cur, v);
+                                    started = 1;
+                                } else {
+                                    if (strpbrk(v, "*?[")) glob_ok = 1;
+                                    add_fields(&cur, &res, &started, v, ifs_string(sh));
+                                }
+                            }
+                        }
+                        sv_free(&av);
+                        break;
+                    }
+                }
+            }
+            if (!strcmp(ptxt, "@") || !strcmp(ptxt, "*")) {
+                int star = (ptxt[0] == '*');
+                if (nargs == 0) {
                     if (s->quoted) keep_empty = 1;
                     break;
                 }
                 if (s->quoted && star) {
-                    /* "$*" is one field: the arguments joined by the first
-                       character of IFS (nothing at all when IFS is empty) */
                     const char *ifs = ifs_string(sh);
                     char sep = *ifs ? *ifs : 0;
-                    for (size_t i = 0; i < sh->args.count; i++) {
+                    for (size_t i = 0; i < nargs; i++) {
                         if (i && sep) sb_addc(&cur, sep);
-                        sb_adds(&cur, sh->args.items[i]);
+                        sb_adds(&cur, astrvec_get(sh->args, i));
                     }
                     started = 1;
                     break;
                 }
                 int first = 1;
-                for (size_t i = 0; i < sh->args.count; i++) {
+                for (size_t i = 0; i < nargs; i++) {
+                    const char *arg = astrvec_get(sh->args, i);
                     if (!first) flush_cur(&cur, &res, &started);
                     if (s->quoted || no_split) {
-                        sb_adds(&cur, sh->args.items[i]);
+                        sb_adds(&cur, arg);
                         started = 1;
                     } else {
-                        if (strpbrk(sh->args.items[i], "*?[")) glob_ok = 1;
-                        add_fields(&cur, &res, &started, sh->args.items[i], ifs_string(sh));
+                        if (strpbrk(arg, "*?[")) glob_ok = 1;
+                        add_fields(&cur, &res, &started, arg, ifs_string(sh));
                     }
                     first = 0;
                 }
                 break;
             }
-            char *val = param_expand_text(sh, s->text);
+            char *val = param_expand_text(sh, ptxt);
             if (s->quoted) keep_empty = 1;
             if (val) {
                 if (!s->quoted && strpbrk(val, "*?[")) glob_ok = 1;
@@ -941,17 +1694,37 @@ static int expand_word_flags(shell *sh, word *w, strvec *out, int no_split) {
         }
         case SEG_ARITH: {
             long long v = 0;
-            if (arith_eval(sh, s->text, &v) != 0) {
-                errf("winshell: %s: arithmetic syntax error\n", s->text);
+            const char *atxt = astr_cstr(s->text);
+            if (arith_eval(sh, atxt, &v) != 0) {
+                errf("winshell: %s: arithmetic syntax error\n", atxt);
+                if (!sh->interactive) { sh->exit_requested = 1; sh->exit_code = 1; }
                 v = 0;
             }
             sb_printf(&cur, "%lld", v);
             started = 1;
             break;
         }
+        case SEG_PROCSUB_IN:
+        case SEG_PROCSUB_OUT: {
+            const char *pp = procsub_start(sh, s->kind == SEG_PROCSUB_OUT,
+                                           astr_cstr(s->text));
+            if (!pp) {
+                errf("winshell: process substitution: cannot create pipe\n");
+                sh->last_status = 1;
+                break;
+            }
+            sb_adds(&cur, pp);
+            started = 1;
+            break;
+        }
         case SEG_CMDSUB: {
             char *cap = NULL;
-            int sub_status = shell_capture(sh, s->text, &cap);
+            char *cap_cmd = NULL;
+            const char *cmdtext = astr_cstr(s->text);
+            int sub_status = cmdsub_file_redirect(cmdtext, &cap_cmd)
+                                 ? shell_capture(sh, cap_cmd, &cap)
+                                 : shell_capture(sh, cmdtext, &cap);
+            if (cap_cmd) xfree(cap_cmd);
             /* `x=$(false)` must leave $? = 1.  A following command overwrites
                last_status with its own exit code, so this only survives for a
                bare assignment (or another substitution), matching bash. */
@@ -991,6 +1764,7 @@ static int expand_word_flags(shell *sh, word *w, strvec *out, int no_split) {
                 continue;
             }
             sv_free(&matches);
+            if (sh->nullglob) continue; /* 无匹配：整个词消失 */
         }
         sv_push(out, word_s);
     }

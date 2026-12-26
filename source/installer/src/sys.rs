@@ -14,6 +14,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::process::Command;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
@@ -42,6 +43,56 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 系统工具（icacls、schtasks、whoami 等）在中文 Windows 上按 OEM 代码页
+/// 输出，直接当 UTF-8 解会变成乱码。先试 UTF-8，失败后按 OEM 代码页转成
+/// UTF-16 再落回 UTF-8；这样英文系统与中文系统都不会出现替换字符。
+fn decode_console(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    let code_page = unsafe { GetOEMCP() };
+    decode_with_code_page(bytes, code_page).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn decode_with_code_page(bytes: &[u8], code_page: u32) -> Option<String> {
+    let len = bytes.len();
+    if len == 0 || len > u32::MAX as usize {
+        return None;
+    }
+    let needed = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            len as i32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            len as i32,
+            buffer.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    buffer.truncate(written as usize);
+    Some(String::from_utf16_lossy(&buffer))
+}
+
 /// Runs a program and returns stdout+stderr. `Err` carries the exit code and
 /// whatever the tool printed, so the GUI can show the real reason.
 pub fn run(program: &str, args: &[&str]) -> Result<String, String> {
@@ -64,8 +115,8 @@ pub fn run(program: &str, args: &[&str]) -> Result<String, String> {
     let output = command
         .output()
         .map_err(|e| format!("无法启动 {}：{e}", program))?;
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut text = decode_console(&output.stdout);
+    let stderr = decode_console(&output.stderr);
     if !stderr.trim().is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -84,11 +135,22 @@ pub fn run(program: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// A GUI subsystem binary has no console of its own; `--check` borrows the one
-/// it was started from so its report is visible in a terminal.
+/// A GUI subsystem binary has no console of its own; `--check` / `--install`
+/// borrow the console it was started from so the report is visible in a
+/// terminal. When stdout/stderr were redirected to a file or pipe the handles
+/// are already valid, and AttachConsole would clobber them with console
+/// handles — so only attach when both are absent.
 pub fn attach_parent_console() {
-    unsafe {
-        AttachConsole(ATTACH_PARENT_PROCESS);
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    fn missing(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+        handle.is_null() || handle as isize == -1
+    }
+    let out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    let err = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if missing(out) && missing(err) {
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
     }
 }
 
@@ -192,33 +254,65 @@ pub fn program_files_dir() -> Result<std::path::PathBuf, String> {
     known_folder_path(&FOLDERID_ProgramFiles, "Program Files")
 }
 
-/// Replace inherited permissions on a system-owned directory tree with a
-/// fixed-SID allow-list. This protects SYSTEM-launched binaries and sudoers.
+/// 把系统目录树的权限收敛为固定 SID 白名单：
+///   - 所有者：BUILTIN\Administrators（提升后的进程可管理，过滤令牌无法改写）
+///   - SYSTEM、Administrators：完全控制
+///   - Users：读取与执行（任何账户都能运行 winshell.exe，Win+R 也能启动）
+///
+/// 关键细节：`icacls /grant ... (OI)(CI)` 的继承标志只对目录有意义；如果把
+/// `/inheritance:r /T` 和授权写在同一条命令里，icacls 会先移除所有子文件的
+/// 继承 ACE，又无法把 `(OI)(CI)` 套到文件上，结果是文件得到“空 DACL”，
+/// 连管理员都被拒绝访问。正确做法：根目录单独授权（不带 /T），再让每个
+/// 子项 `/reset` 重新继承根目录的 ACE。
 pub fn secure_system_tree(path: &std::path::Path) -> Result<(), String> {
-    let path = path
+    let text = path
         .to_str()
         .ok_or_else(|| format!("路径包含 Windows 不支持的字符：{}", path.display()))?;
-    // Reset first so pre-existing explicit grants such as Everyone:Modify
-    // cannot survive merely removing inherited entries. Use Administrators as
-    // owner: assigning SYSTEM requires SeRestorePrivilege and fails with 1307
-    // on ordinary elevated administrator tokens. The group is deny-only in a
-    // filtered token, so it does not let an unelevated process rewrite the ACL.
-    run("icacls", &[path, "/reset", "/T"])?;
-    run("icacls", &[path, "/setowner", "*S-1-5-32-544", "/T"])?;
+    // 旧版本留下的空 DACL 文件可能连管理员都打不开：icacls /setowner 本身
+    // 也要受 DACL 检查（WRITE_OWNER），在坏文件上会“拒绝访问”，且所有者
+    // 只隐式拥有 WRITE_DAC 而不是 WRITE_OWNER。takeown 会启用
+    // SeTakeOwnershipPrivilege 绕过 DACL，把整树所有者直接交给
+    // Administrators；之后的 /reset 才写得动每个文件的 DACL。
+    let _ = run("takeown", &["/F", text, "/R", "/A", "/D", "Y"]);
+    run("icacls", &[text, "/reset", "/T"])?;
     run(
         "icacls",
         &[
-            path,
+            text,
             "/inheritance:r",
-            "/T",
             "/grant:r",
             "*S-1-5-18:(OI)(CI)F",
             "*S-1-5-32-544:(OI)(CI)F",
             "*S-1-5-32-545:(OI)(CI)RX",
         ],
     )?;
-    run("icacls", &[path, "/verify", "/T"])?;
-    verify_admin_owner(std::path::Path::new(path))
+    reset_descendants(path)?;
+    run("icacls", &[text, "/verify", "/T"])?;
+    verify_admin_owner(path)
+}
+
+/// 让根目录下的每一项重新继承根目录 DACL。对文件执行 `/reset` 会丢掉只属于
+/// 目录的 (OI)(CI) 继承标志，得到正确的 `(I)(RX)` / `(I)(F)`。
+fn reset_descendants(dir: &std::path::Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("无法读取目录 {}：{e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("无法读取目录项：{e}"))?;
+        let child = entry.path();
+        let meta = std::fs::symlink_metadata(&child)
+            .map_err(|e| format!("无法检查 {}：{e}", child.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("安全目录树包含重解析点：{}", child.display()));
+        }
+        let child_text = child
+            .to_str()
+            .ok_or_else(|| format!("路径包含 Windows 不支持的字符：{}", child.display()))?;
+        run("icacls", &[child_text, "/reset"])?;
+        if meta.is_dir() {
+            reset_descendants(&child)?;
+        }
+    }
+    Ok(())
 }
 
 fn verify_admin_owner(path: &std::path::Path) -> Result<(), String> {
@@ -278,6 +372,7 @@ mod registry {
 
     const ENVIRONMENT: &str = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
     const APP_KEY: &str = "SOFTWARE\\WinShell";
+    const APP_PATHS_KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\winshell.exe";
 
     pub fn set_install_dir(dir: &str) -> Result<(), String> {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
@@ -285,7 +380,9 @@ mod registry {
             .create_subkey(APP_KEY)
             .map_err(|e| format!("无法写入 HKLM\\{APP_KEY}：{e}"))?;
         key.set_value("InstallDir", &dir)
-            .map_err(|e| format!("无法写入 InstallDir：{e}"))
+            .map_err(|e| format!("无法写入 InstallDir：{e}"))?;
+        key.set_value("Version", &env!("CARGO_PKG_VERSION"))
+            .map_err(|e| format!("无法写入 Version：{e}"))
     }
 
     pub fn install_dir() -> Option<String> {
@@ -300,6 +397,36 @@ mod registry {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         hklm.delete_subkey_all(APP_KEY)
             .map_err(|e| format!("无法删除 HKLM\\{APP_KEY}：{e}"))
+    }
+
+    /// App Paths 让“运行”对话框与开始菜单搜索在 PATH 刷新前也能直接解析
+    /// `WinShell`，同时告诉 Explorer 可执行文件的完整位置。
+    pub fn set_app_path(exe: &str, dir: &str) -> Result<(), String> {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let (key, _) = hklm
+            .create_subkey(APP_PATHS_KEY)
+            .map_err(|e| format!("无法写入 App Paths 注册表项：{e}"))?;
+        key.set_value("", &exe)
+            .map_err(|e| format!("无法写入 App Paths 默认值：{e}"))?;
+        key.set_value("Path", &dir)
+            .map_err(|e| format!("无法写入 App Paths Path：{e}"))
+    }
+
+    pub fn app_path() -> Option<String> {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        hklm.open_subkey(APP_PATHS_KEY)
+            .ok()?
+            .get_value::<String, _>("")
+            .ok()
+    }
+
+    pub fn remove_app_path() -> Result<(), String> {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        match hklm.delete_subkey_all(APP_PATHS_KEY) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("无法删除 App Paths 注册表项：{error}")),
+        }
     }
 
     /// Reads the machine-wide PATH without expanding it, so unusual entries
@@ -388,6 +515,6 @@ mod registry {
 }
 
 pub use registry::{
-    delete_app_key, install_dir as registered_install_dir, path_add, path_contains, path_remove,
-    set_install_dir,
+    app_path, delete_app_key, install_dir as registered_install_dir, path_add, path_contains,
+    path_remove, remove_app_path, set_app_path, set_install_dir,
 };

@@ -115,6 +115,9 @@ int applet_pkill(int argc, char **argv);
 int applet_killall(int argc, char **argv);
 int applet_pidof(int argc, char **argv);
 int applet_iconv(int argc, char **argv);
+int applet_about(int argc, char **argv);
+int applet_fortune(int argc, char **argv);
+int applet_cowsay(int argc, char **argv);
 
 static const applet_def g_applets[] = {
     {"man", applet_man, "show the Chinese manual page for a command"},
@@ -228,6 +231,11 @@ static const applet_def g_applets[] = {
     {"killall", applet_killall, "terminate processes by exact name"},
     {"pidof", applet_pidof, "print the pid of a named process"},
     {"iconv", applet_iconv, "convert text between encodings"},
+
+    /* about and fun */
+    {"about", applet_about, "show information about WinShell"},
+    {"fortune", applet_fortune, "print a random quote"},
+    {"cowsay", applet_cowsay, "make an ASCII cow say something"},
 
     {NULL, NULL, NULL},
 };

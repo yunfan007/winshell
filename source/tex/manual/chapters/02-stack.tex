@@ -15,7 +15,7 @@
 正则 & 自研 POSIX ERE 引擎 & 不引入 PCRE；支持分组、反向引用、字符类、区间量词，供 \code{grep}/\code{sed}/\code{expr} 共用 \\
 摘要算法 & Windows CNG（\file{bcrypt.lib}） & MD5/SHA-1/SHA-256/SHA-512 走系统实现，与 coreutils 逐字节一致，无需自带算法代码 \\
 内存管理 & 自建分配器 + ARC 运行时 & 记账、毒化、守卫页三档检测；引用计数句柄防 UAF \\
-安装程序 & Rust 1.98.1 + eframe/egui 0.29 & 跨平台声明式 UI，单文件 4.91 MiB；\file{winreg} 与 \file{windows-sys} 直接操作注册表、令牌、计划任务 \\
+安装程序 & Rust 1.101（GNU 宿主）+ eframe/egui 0.29 & 跨平台声明式 UI，单文件 4.75 MiB；\file{winreg} 与 \file{windows-sys} 直接操作注册表、令牌、计划任务 \\
 构建脚本 & PowerShell 7.6.4 & 定位 WinLibs GCC 16.2 与 windres，调 \code{gcc.exe}、\code{windres.exe}，链接期启用 LTO \\
 测试脚本 & PowerShell + Python 3.13 & 功能用例、内存矩阵；差分测试用 Python 驱动两个 shell 并比对 \\
 文档排版 & XeLaTeX + ctex & 中文排版与代码高亮（即本文档） \\
@@ -37,25 +37,24 @@ C 的代价是内存安全要自己负责。这个代价在本项目里是用工
 
 \section{安装器界面}
 
-安装器是即时模式界面，版面按 8pt 网格排：窗口 820×640（最小 760×560），页边距 24，控件高 28，字号只用 11、12、13、15、18、24 六档。不画圆角、不加阴影，层级只靠底色（\code{\#16181c} 页面、\code{\#1e2126} 标题栏与底栏、\code{\#23272e} 输入框）与 1px 描边维持，避免“阴影 + 圆角 + 彩色块”三种手段同时抢注意力。
+安装器是即时模式界面（egui），浅色主题，窗口默认 920×700（最小 840×620）。版面分三块：左侧 212px 固定导航栏（应用标识、三步流程“选择位置 / 安装 / 完成”与权限状态），右侧白色内容区，底部 32px 按钮栏。控件高 32，圆角 4px，不画阴影；层级只靠底色（\code{\#ffffff} 内容区与输入框、\code{\#f4f5f7} 导航栏与底栏、\code{\#e9ecef} 悬停、\code{\#e8f0fc} 当前步骤与选中）与 1px 描边维持。字号只用 12、13、14、16、20、24 六档（正文 14、次要 13、辅助 12），间距只用 4/8/12/16/24/32 的刻度。字体以 Segoe UI 打头，微软雅黑（等线、黑体、宋体依次回退）补中文，等宽用 Consolas。
 
 \begin{table}[H]
 \centering\small
-\caption{安装器四个版块}
+\caption{安装器三个版块}
 \begin{tabularx}{\linewidth}{@{}l l X@{}}
 \toprule
-\textbf{版块} & \textbf{高度} & \textbf{内容} \\
+\textbf{版块} & \textbf{尺寸} & \textbf{内容} \\
 \midrule
-标题栏 & 68 & 32px 图标、产品名 18 号、版本行 11 号、右侧权限徽标与提权按钮 \\
-步骤条 & 44 & \code{1 选择位置 > 2 安装 > 3 完成}；当前步强调色，已过步绿色，未到步弱化 \\
-内容区 & 自适应 & 单列；区块间距 24，行距 4/8；三页见第 5 章 \\
-底栏 & 52 & 左侧 11 号说明，右侧 28px 按钮（主动作在最右） \\
+导航栏 & 宽 212 & 36px 图标、产品名 20 号、版本行 12 号；三步流程；底部权限卡片（绿色盾牌“管理员权限”或红色“普通权限”加提权按钮） \\
+内容区 & 自适应 & 页标题 24 号加 13 号说明；区块标题 16 号；明细行 32px（名称 84px 列加 13 号说明） \\
+底栏 & 高 56 & 左侧 12 号说明；右侧 32px 按钮，主动作在最右（安装；卸载需二次确认；结果页为“完成”或“重试”） \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 颜色不是凭肉眼定的。安装器目录下有一份 \file{design-tokens.json}，把每个“前景/背景”色对与阈值交给脚本，
-由脚本按 WCAG 相对亮度公式实算：正文不低于 4.5:1，边框与图形不低于 3:1。
+由脚本按 WCAG 相对亮度公式实算：正文不低于 4.5:1，边框与图形不低于 3:1。下表是脚本输出的代表值：
 
 \begin{table}[H]
 \centering\small
@@ -64,19 +63,21 @@ C 的代价是内存安全要自己负责。这个代价在本项目里是用工
 \toprule
 \textbf{前景} & \textbf{背景} & \textbf{实测} & \textbf{用途} \\
 \midrule
-\code{\#e6e9ee} & \code{\#16181c} & 14.6:1 & 正文 \\
-\code{\#a7afba} & \code{\#16181c} & 8.03:1 & 次要正文 \\
-\code{\#8a93a1} & \code{\#16181c} & 5.73:1 & 辅助文字 \\
-\code{\#ffffff} & \code{\#2f6feb} & 4.57:1 & 主按钮文字 \\
-\code{\#6a7482} & \code{\#23272e} & 3.16:1 & 输入框边框 \\
-\code{\#2f6feb} & \code{\#16181c} & 3.89:1 & 强调描边 \\
+\code{\#1B1F24} & \code{\#FFFFFF} & 16.56:1 & 正文 \\
+\code{\#4A5260} & \code{\#FFFFFF} & 7.87:1 & 次要正文 \\
+\code{\#5E6775} & \code{\#F4F5F7} & 5.24:1 & 侧栏辅助文字 \\
+\code{\#FFFFFF} & \code{\#0B5FD0} & 5.9:1 & 主按钮文字 \\
+\code{\#7A828E} & \code{\#FFFFFF} & 3.88:1 & 输入框与次按钮边框 \\
+\code{\#167A48} & \code{\#FFFFFF} & 5.37:1 & 成功图标与文字 \\
+\code{\#B42318} & \code{\#FFFFFF} & 6.57:1 & 失败文字 \\
+\code{\#8A5200} & \code{\#FDF3E2} & 5.81:1 & 警告条 \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-上表每行都来自脚本输出，不是手写的估计值；全部 27 个色对与判定阈值记在安装器目录的 《工程手册》第 6 章里。
+全部 22 个色对（13 组正文、9 组图形）以及间距、字号刻度都登记在 \file{installer/assets/design-tokens.json}，由 gui-design 的校验脚本逐项实算，全部通过。
 
-安装输出这个数据区把五种状态都画了出来：空（说明“还没有输出”与下一步）、加载（执行页 300ms 后出现进度环并计时）、错误（结果页列前五条失败步骤，主按钮变“重试”）、无权限（选择位置页黄色提示条加提权按钮）、满溢（只渲染最近 400 行并提示总行数，“复制全部”可取完整文本）。控件六态齐全，聚焦态是按钮外扩 2px 的 1px 强调色描边——egui 默认不给按钮画焦点框，这一笔得自己补，否则键盘用户看不见自己在哪。文案一律用动词短语：“安装”“卸载”“确认卸载”“检查状态”“恢复默认”“复制”“重试”“完成”。
+安装输出数据区把五种状态都画了出来：空（说明“还没有输出”或“尚未检查”并给出动作按钮）、加载（执行页 300ms 后出现进度环并计时）、结果（逐步对勾或叉号与成功/失败计数）、错误（结果页列出全部失败步骤与原因，主按钮变“重试”）、满溢（只渲染最近 400 行并提示总行数，“复制全部”取完整文本）。控件六态齐全：默认、悬停、按下、禁用、聚焦（按钮外扩 2px 的主色描边）、加载（按钮锁死并显示提示）。图标全部用 painter 手绘单色矢量（对勾、叉号、盾牌），不用 emoji。文案一律用动词短语。
 
 \section{依赖策略}
 
@@ -89,7 +90,7 @@ C 的代价是内存安全要自己负责。这个代价在本项目里是用工
   \item \textbf{不用 getopt}：各命令的选项解析是十几行的显式循环，比引一个库更容易对齐 GNU 的“选项可合并、可后置”细节。
 \end{itemize}
 
-结果是 release 构建只有一个约 0.94 MiB 的 exe，链接 \file{advapi32}、\file{bcrypt}、\file{user32}、\file{shell32}、\file{ole32}、\file{version} 六个系统库；libgcc 静态链接，运行时只依赖 Windows 自带的 UCRT（\file{ucrtbase.dll}），不需要 VC++ 运行库。
+结果是 release 构建只有一个约 1.34 MiB 的 exe，链接 \file{advapi32}、\file{bcrypt}、\file{user32}、\file{shell32}、\file{ole32}、\file{version} 六个系统库；libgcc 静态链接，运行时只依赖 Windows 自带的 UCRT（\file{ucrtbase.dll}），不需要 VC++ 运行库。
 
 \section{工具链清单}
 
@@ -101,9 +102,8 @@ C 的代价是内存安全要自己负责。这个代价在本项目里是用工
 \textbf{工具} & \textbf{本机版本} & \textbf{是否必需} & \textbf{用途} \\
 \midrule
 WinLibs GCC / MinGW-w64 & 16.2.0 / UCRT 14 & 必需 & C23 编译器 \code{gcc.exe}、资源编译器 \code{windres.exe}、静态 libgcc \\
-Visual Studio Build Tools + Windows SDK & 2022（VC 工具 + SDK） & 仅安装程序 & 作为 Rust stable MSVC 的链接器与 \code{rc.exe}，不参与 C 代码编译 \\
 PowerShell & 7.6.4 & 必需 & 运行 \file{build.ps1} 与发布脚本 \\
-Rust 工具链 & cargo 1.98.1 & 仅安装程序 & 构建 \file{winshell-installer.exe} \\
+Rust 工具链（GNU 宿主） & stable 1.101 / \code{x86\_64-pc-windows-gnu} & 仅安装程序 & 构建 \file{winshell-installer.exe}；链接器与资源编译器仍用上面的 GCC 与 \code{windres}，不需要 MSVC / Visual Studio / Windows SDK \\
 Python & 3.13.16 & 仅开发期 & 图标生成与开发期差分脚本，不随发行包 \\
 Git for Windows & 任意近期版本 & 仅开发期 & 提供 bash 与 GNU 工具作为差分基准 \\
 XeLaTeX（MiKTeX） & 随发行版 & 仅本文档 & 排版 \\

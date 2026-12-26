@@ -82,6 +82,74 @@ fn prepare_data_dir() -> Result<PathBuf, String> {
     external_install_path(&canonical)
 }
 
+/// Windows Terminal 在 Win11 上读取 %ProgramData%\Microsoft\Windows Terminal\
+/// Fragments\<应用名>\*.json，并为其中每个 profile 在标签页下拉列表里生成
+/// 一个入口。只写我们自己的子目录，卸载时也只删除这个目录。
+fn terminal_fragment_dir() -> Result<PathBuf, String> {
+    Ok(sys::program_data_dir()?
+        .join("Microsoft")
+        .join("Windows Terminal")
+        .join("Fragments")
+        .join("WinShell"))
+}
+
+fn terminal_fragment_json(shell: &Path) -> String {
+    let escaped = shell
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        r#"{{
+  "$schema": "https://aka.ms/terminal-profiles-schema",
+  "profiles": [
+    {{
+      "name": "WinShell",
+      "commandline": "\"{escaped}\"",
+      "icon": "{escaped}",
+      "startingDirectory": "%USERPROFILE%",
+      "tabTitle": "WinShell",
+      "hidden": false
+    }}
+  ]
+}}
+"#
+    )
+}
+
+fn install_terminal_fragment(shell: &Path) -> Result<PathBuf, String> {
+    let dir = terminal_fragment_dir()?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("无法创建 Windows Terminal 配置目录 {}：{e}", dir.display()))?;
+    let file = dir.join("winshell.json");
+    fs::write(&file, terminal_fragment_json(shell))
+        .map_err(|e| format!("无法写入 Windows Terminal 配置 {}：{e}", file.display()))?;
+    Ok(file)
+}
+
+fn remove_terminal_fragment() -> Result<(), String> {
+    let dir = terminal_fragment_dir()?;
+    let file = dir.join("winshell.json");
+    match fs::remove_file(&file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("无法删除 Windows Terminal 配置 {}：{error}", file.display())),
+    }
+    match fs::remove_dir(&dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        Err(error) => Err(format!("无法删除 Windows Terminal 配置目录 {}：{error}", dir.display())),
+    }
+}
+
+/// 结束任何正在运行的守护进程（旧版安装、开发目录里手动启动的实例）。
+/// 同名管道被旧实例占着时，新装的 winshell 会拒绝连接并提示“被非受信任的
+/// 程序占用”，所以安装与卸载前都要清掉旧实例。没有进程时 taskkill 会报错，
+/// 这里按“本来就没有”处理。
+fn stop_running_daemons() {
+    let _ = sys::run("taskkill", &["/F", "/IM", PAYLOAD_DAEMON]);
+}
+
 /// schtasks wants a Unicode XML file; UTF-16LE with a BOM.
 fn task_xml(daemon: &Path) -> Vec<u8> {
     // Install paths can contain XML metacharacters (for example, "R&D").
@@ -216,6 +284,7 @@ pub fn install(install_dir: &Path) -> Report {
             return report;
         }
     }
+    stop_running_daemons();
     std::thread::sleep(std::time::Duration::from_millis(300));
 
     // 1. binaries（内嵌在安装器里，不再依赖旁边的文件）
@@ -267,6 +336,20 @@ pub fn install(install_dir: &Path) -> Report {
         },
     );
 
+    // 3b. App Paths：让 Win+R 输入 WinShell 在没有刷新环境变量的会话里也能
+    //     直接解析到 winshell.exe，并让开始菜单搜索找到它。
+    let shell_exe = install_dir.join(PAYLOAD_SHELL);
+    let shell_text = shell_exe.to_string_lossy().to_string();
+    let app_path = sys::set_app_path(&shell_text, &dir_text);
+    step(
+        &mut report,
+        app_path.is_ok(),
+        match &app_path {
+            Ok(()) => format!("已登记 App Paths：运行框输入 WinShell 即可启动（{}）", shell_text),
+            Err(e) => e.clone(),
+        },
+    );
+
     // 4. allow list for sudo: the account that ran the installer
     let (user, sid) = sys::current_account();
     let data = match prepare_data_dir() {
@@ -280,7 +363,7 @@ pub fn install(install_dir: &Path) -> Report {
         let file = data.join("sudoers.txt");
         if !file.exists() {
             let body = format!(
-                "# WinShell sudo 白名单：一行一个账户（SID 或 用户名），# 开头为注释\n\
+                "# WinShell sudo 白名单：一行一个条目（账户名、账户 SID，或 %组名、%组SID），# 开头为注释\n\
                  # 由安装程序在 {} 写入\n{}\n{}\n",
                 chrono_like_stamp(),
                 sid,
@@ -306,6 +389,21 @@ pub fn install(install_dir: &Path) -> Report {
         ));
         return report;
     }
+
+    // 4b. Windows Terminal（Win11）的 profile 片段：标签页下拉列表里多出
+    //     “WinShell”，点开就是一个跑 winshell.exe 的终端标签。
+    let terminal = install_terminal_fragment(&shell_exe);
+    step(
+        &mut report,
+        terminal.is_ok(),
+        match &terminal {
+            Ok(file) => format!(
+                "已注册 Windows Terminal 配置：{}（新开终端后出现在配置文件列表）",
+                file.display()
+            ),
+            Err(e) => e.clone(),
+        },
+    );
 
     // 5. the logon task that runs the daemon as SYSTEM
     let task = (|| -> Result<(), String> {
@@ -379,6 +477,8 @@ pub fn uninstall(install_dir: &Path) -> Report {
             Err(e) => format!("计划任务删除失败（可能本就没有安装）：{e}"),
         },
     );
+    stop_running_daemons();
+    std::thread::sleep(std::time::Duration::from_millis(200));
 
     let dir_text = install_dir.to_string_lossy().to_string();
     let removed_path = sys::path_remove(&dir_text);
@@ -390,6 +490,26 @@ pub fn uninstall(install_dir: &Path) -> Report {
                 sys::broadcast_environment_change();
                 format!("已从系统 PATH 移除 {dir_text}")
             }
+            Err(e) => e.clone(),
+        },
+    );
+
+    let removed_app_path = sys::remove_app_path();
+    step(
+        &mut report,
+        removed_app_path.is_ok(),
+        match &removed_app_path {
+            Ok(()) => "已删除 App Paths 注册表项".to_string(),
+            Err(e) => e.clone(),
+        },
+    );
+
+    let removed_terminal = remove_terminal_fragment();
+    step(
+        &mut report,
+        removed_terminal.is_ok(),
+        match &removed_terminal {
+            Ok(()) => "已移除 Windows Terminal 的 WinShell 配置".to_string(),
             Err(e) => e.clone(),
         },
     );
@@ -482,6 +602,26 @@ pub fn status(install_dir: &Path) -> Report {
     );
     let on_path = sys::path_contains(&dir_text);
     step(&mut report, on_path, format!("系统 PATH 已包含该目录：{}", yes_no(on_path)));
+    let shell_text = shell.to_string_lossy().to_string();
+    let app_path_ok = sys::app_path()
+        .map(|value| value.eq_ignore_ascii_case(&shell_text))
+        .unwrap_or(false);
+    step(
+        &mut report,
+        app_path_ok,
+        match sys::app_path() {
+            Some(value) => format!("App Paths 指向 {value}"),
+            None => "App Paths 未登记（Win+R 输入 WinShell 可能找不到）".to_string(),
+        },
+    );
+    let terminal_ok = terminal_fragment_dir()
+        .map(|dir| dir.join("winshell.json").is_file())
+        .unwrap_or(false);
+    step(
+        &mut report,
+        terminal_ok,
+        format!("Windows Terminal 配置（WinShell）：{}", yes_no(terminal_ok)),
+    );
     let task = sys::run("schtasks", &["/Query", "/TN", TASK_NAME]);
     step(
         &mut report,

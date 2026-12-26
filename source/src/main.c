@@ -96,13 +96,19 @@ static void shell_dtor(hnd self) {
     /* frames left over from an abnormal unwind (exit inside a function) */
     while (sh->nframes > 0) frame_pop(sh);
     if (sh->frames) xfree(sh->frames);
-    sv_free(&sh->args);
-    sv_free(&sh->history);
-    if (sh->script_name) xfree(sh->script_name);
+    arc_release(sh->args);
+    arc_release(sh->history);
+    arc_release(sh->script_name);
+    arc_release(sh->cancel);
+    compspec_free_all(sh->comps);
+    sh->comps = NULL;
+    arc_release(sh->hash_path);
+    sh->hash_path = NULL;
+    /* hashes 链由 shell_scan 的强边释放，这里不重复 arc_release */
     /* `exec 3>file` 留下的高位描述符不属于任何作业，必须在这里关掉 */
     for (int i = 0; i < 16; i++) {
         if (sh->extra_fds[i]) {
-            CloseHandle(sh->extra_fds[i]);
+            wh_release(sh->extra_fds[i]);
             sh->extra_fds[i] = NULL;
         }
     }
@@ -111,6 +117,8 @@ static void shell_dtor(hnd self) {
 static void shell_scan(hnd self, arc_visit_fn visit, void *ctx) {
     shell *sh = (shell *)self;
     if (sh->jobs) visit((hnd)sh->jobs, ctx); /* strong: parent owns the job chain */
+    if (sh->procsubs) visit((hnd)sh->procsubs, ctx); /* strong: scope-owned process substitutions */
+    if (sh->hashes) visit((hnd)sh->hashes, ctx); /* strong: command path cache chain */
 }
 
 /* 建立 shell 对象：变量表、函数表、别名表、作业表、选项与 IO 全部置初值，
@@ -138,8 +146,18 @@ void shell_init(shell *sh, int interactive) {
     sh->continue_count = 0;
     sh->return_flag = 0;
     sh->return_status = 0;
-    sv_init(&sh->args);
-    sv_init(&sh->history);
+    sh->args = astrvec_new();
+    sh->history = astrvec_new();
+    sh->script_name = NULL;
+    sh->cancel = NULL;
+    sh->procsubs = NULL;
+    sh->comps = NULL;
+    sh->comp_active = 0;
+    sh->comp_active_opts = 0;
+    sh->comp_result_opts = 0;
+    sh->hashes = NULL;
+    sh->hash_path = NULL;
+    memset(sh->extra_fds, 0, sizeof(sh->extra_fds));
     sh->interactive = interactive;
     sh->pid = (int)GetCurrentProcessId();
     import_environment(sh);
@@ -190,8 +208,15 @@ void shell_free(shell *sh) {
        in-process job threads first; clones have no job chain and skip this. */
     if (sh->jobs) {
         /* Cooperative first: applets poll this flag and unwind normally. */
-        for (job *jb = sh->jobs; jb; jb = jb->next)
-            if (jb->cancel && !jb->done) InterlockedExchange(jb->cancel, 1);
+        for (job *jb = sh->jobs; jb; jb = jb->next) {
+            /* A stopped job cannot observe cancellation until it runs again. */
+            if (jb->stopped) job_set_stopped(jb, 0);
+            if (jb->cancel && !jb->done) aflag_set(jb->cancel, 1);
+            /* External children do not watch the cooperative flag; terminate
+               the job's process group so shell exit does not wait 10 seconds
+               and then leak the shell structure. */
+            if (!jb->done) job_terminate_children(jb, 1);
+        }
         if (!ws_wait_background(10000)) {
             /* Freeing the job chain now would pull cancel flags and ASTs out
                from under live threads.  At process shutdown a deliberate leak
@@ -200,6 +225,18 @@ void shell_free(shell *sh) {
             return;
         }
     }
+    /* Process-substitution workers own cloned shells and may still be blocked
+       in ConnectNamedPipe or running the inner command.  Close persistent
+       `exec > >(...)` client handles first so their consumers observe EOF,
+       then stop and join all workers before the ARC graph is released;
+       otherwise worker threads would read freed handles after shell teardown. */
+    for (int i = 0; i < 16; i++) {
+        if (sh->extra_fds[i]) {
+            wh_release(sh->extra_fds[i]);
+            sh->extra_fds[i] = NULL;
+        }
+    }
+    procsub_cleanup_all(sh);
     /* one release: the destructor frees the payload and the runtime releases
        the owned job chain, closing every process handle on the way */
     arc_release(sh);
@@ -268,14 +305,197 @@ static void make_prompt(shell *sh, strbuf *out) {
     xfree(cwd);
 }
 
-/* 读一行交互输入：处理反斜杠续行，Ctrl+C 返回中断码，EOF 返回 0。
- * 返回的行不含换行符；超长行按缓冲增长，不截断。
- */
-static int read_interactive_line(strbuf *line) {
-    /* 8 KiB of UTF-16 is too much for the stack of an interactive loop */
+/* ---- 交互式行编辑器：TAB 补全 + 基本行内编辑 -------------------------- */
+
+/* 取一个 UTF-8 码点的字节长度（非法字节按 1 处理）。 */
+static size_t u8_char_len(const char *s, size_t len, size_t pos) {
+    if (pos >= len) return 0;
+    unsigned char c = (unsigned char)s[pos];
+    size_t n = 1;
+    if (c >= 0xF0) n = 4;
+    else if (c >= 0xE0) n = 3;
+    else if (c >= 0xC0) n = 2;
+    if (pos + n > len) n = 1;
+    return n;
+}
+
+static size_t u8_prev_pos(const char *s, size_t len, size_t pos) {
+    if (pos == 0) return 0;
+    pos--;
+    while (pos > 0 && ((unsigned char)s[pos] & 0xC0) == 0x80) pos--;
+    (void)len;
+    return pos;
+}
+
+static size_t u8_next_pos(const char *s, size_t len, size_t pos) {
+    if (pos >= len) return len;
+    return pos + u8_char_len(s, len, pos);
+}
+
+/* 解码一个 UTF-8 码点，*pos 前移；返回 0 表示无效。 */
+static unsigned u8_decode(const char *s, size_t len, size_t *pos) {
+    if (*pos >= len) return 0;
+    unsigned char c = (unsigned char)s[*pos];
+    size_t n = u8_char_len(s, len, *pos);
+    unsigned cp = 0;
+    if (n == 1) cp = c;
+    else if (n == 2) cp = ((unsigned)(c & 0x1F) << 6) | ((unsigned char)s[*pos + 1] & 0x3F);
+    else if (n == 3)
+        cp = ((unsigned)(c & 0x0F) << 12) |
+             (((unsigned char)s[*pos + 1] & 0x3F) << 6) |
+             ((unsigned char)s[*pos + 2] & 0x3F);
+    else if (n == 4)
+        cp = ((unsigned)(c & 0x07) << 18) |
+             (((unsigned char)s[*pos + 1] & 0x3F) << 12) |
+             (((unsigned char)s[*pos + 2] & 0x3F) << 6) |
+             ((unsigned char)s[*pos + 3] & 0x3F);
+    *pos += n;
+    return cp;
+}
+
+/* 控制台列宽：CJK/全角/emoji 占两列，组合符占零列，其余一列。 */
+static int u8_width(unsigned cp) {
+    if (cp == 0) return 0;
+    if (cp < 32 || (cp >= 0x7F && cp < 0xA0)) return 0;
+    if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+        (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0xFE20 && cp <= 0xFE2F) ||
+        (cp >= 0x200B && cp <= 0x200F) || (cp >= 0xFE00 && cp <= 0xFE0F))
+        return 0;
+    if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) ||
+        (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1FAFF) ||
+        (cp >= 0x20000 && cp <= 0x3FFFD))
+        return 2;
+    return 1;
+}
+
+static size_t u8_cols(const char *s, size_t len) {
+    size_t cols = 0, pos = 0;
+    while (pos < len) {
+        unsigned cp = u8_decode(s, len, &pos);
+        cols += (size_t)u8_width(cp);
+    }
+    return cols;
+}
+
+/* 把行缓冲的 [start,end) 替换为 ins；保持 NUL 结尾。 */
+static void line_replace(strbuf *line, size_t start, size_t end, const char *ins, size_t inslen) {
+    if (start > line->len) start = line->len;
+    if (end > line->len) end = line->len;
+    if (end < start) end = start;
+    size_t newlen = line->len - (end - start) + inslen;
+    sb_reserve(line, newlen + 1);
+    char *base = line->data;
+    memmove(base + start + inslen, base + end, line->len - end);
+    if (inslen) memcpy(base + start, ins, inslen);
+    line->len = newlen;
+    base[newlen] = 0;
+}
+
+static void edit_write(const char *s, size_t n) {
+    if (n) io_write(ws_io, 0, s, n);
+}
+
+/* 用 ANSI 清行后重绘“提示符 + 行内容”，再把光标移回 tail 列。 */
+static void edit_render(const char *prompt, size_t plen, strbuf *line, size_t cursor) {
+    strbuf out;
+    sb_init(&out);
+    sb_adds(&out, "\r\x1b[J");
+    if (prompt && plen) sb_add(&out, prompt, plen);
+    if (line->data && line->len) sb_add(&out, line->data, line->len);
+    size_t tail = line->len > cursor ? u8_cols(line->data + cursor, line->len - cursor) : 0;
+    if (tail) sb_printf(&out, "\x1b[%zuD", tail);
+    edit_write(out.data ? out.data : "", out.len);
+    io_flush(ws_io);
+    sb_free(&out);
+}
+
+/* 多候选无法继续延长时：清掉当前输入行，换行列出候选，再重绘提示符与输入。 */
+static void edit_list_matches(strvec *matches, const char *prompt, size_t plen,
+                              strbuf *line, size_t cursor) {
+    int width = 80;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info) &&
+        info.dwSize.X > 8)
+        width = info.dwSize.X - 1;
+    strbuf out;
+    sb_init(&out);
+    sb_adds(&out, "\r\x1b[K\r\n");
+    size_t col = 0;
+    for (size_t i = 0; i < matches->count; i++) {
+        const char *m = matches->items[i];
+        size_t mw = u8_cols(m, strlen(m));
+        if (col > 0 && col + mw + 1 > (size_t)width) {
+            sb_adds(&out, "\r\n");
+            col = 0;
+        }
+        sb_adds(&out, m);
+        sb_addc(&out, ' ');
+        col += mw + 1;
+    }
+    sb_adds(&out, "\r\n");
+    edit_write(out.data ? out.data : "", out.len);
+    io_flush(ws_io);
+    sb_free(&out);
+    edit_render(prompt, plen, line, cursor);
+}
+
+/* 把一个 UTF-16 码元（或代理对合成值）插入行缓冲的 cursor 处。 */
+static void edit_insert_wchar(strbuf *line, size_t *cursor, const wchar_t *w, int wn) {
+    char *u = w_to_u8_n(w, (size_t)wn);
+    if (!u) return;
+    size_t n = strlen(u);
+    line_replace(line, *cursor, *cursor, u, n);
+    *cursor += n;
+    xfree(u);
+}
+
+static void edit_complete(shell *sh, strbuf *line, size_t *cursor,
+                          const char *prompt, size_t plen, int *last_tab) {
+    size_t ts = 0, te = 0;
+    strbuf repl;
+    strvec matches;
+    sb_init(&repl);
+    sv_init(&matches);
+    int append_space = 0, extended = 0;
+    int n = shell_complete_token(sh, line->data ? line->data : "", *cursor, &ts, &te,
+                                 &repl, &matches, &append_space, &extended);
+    if (n <= 0) {
+        edit_write("\a", 1);
+        io_flush(ws_io);
+        *last_tab = 0;
+    } else if (n == 1) {
+        line_replace(line, ts, te, repl.data ? repl.data : "", repl.len);
+        *cursor = ts + repl.len;
+        if (append_space && *cursor == line->len) {
+            line_replace(line, *cursor, *cursor, " ", 1);
+            (*cursor)++;
+        }
+        edit_render(prompt, plen, line, *cursor);
+        *last_tab = 0;
+    } else if (extended) {
+        line_replace(line, ts, te, repl.data ? repl.data : "", repl.len);
+        *cursor = ts + repl.len;
+        edit_render(prompt, plen, line, *cursor);
+        *last_tab = 1; /* 再按一次 TAB 立即列出候选 */
+    } else if (*last_tab) {
+        edit_list_matches(&matches, prompt, plen, line, *cursor);
+        *last_tab = 0;
+    } else {
+        edit_write("\a", 1);
+        io_flush(ws_io);
+        *last_tab = 1;
+    }
+    sb_free(&repl);
+    sv_free(&matches);
+}
+
+/* 非控制台或拿不到原始模式时的退路：走系统自带的熟行输入。 */
+static int read_cooked_interactive_line(strbuf *line) {
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     wchar_t *wbuf = (wchar_t *)xmalloc(8192 * sizeof(wchar_t));
     DWORD n = 0;
-    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     if (!ReadConsoleW(h, wbuf, 8000, &n, NULL) || n == 0) {
         xfree(wbuf);
         return -1;
@@ -287,6 +507,183 @@ static int read_interactive_line(strbuf *line) {
     while (line->len && (line->data[line->len - 1] == '\r' || line->data[line->len - 1] == '\n'))
         line->data[--line->len] = 0;
     return 0;
+}
+
+/* 读一行交互输入：控制台用原始按键模式支持 TAB 补全、光标移动与退格；
+ * 非控制台退回到 ReadConsoleW。返回 0 成功，-1 EOF，-2 Ctrl+C 取消当前行。
+ * 行内容不含换行符；超长行按缓冲增长，不截断。
+ */
+static int read_interactive_line(shell *sh, strbuf *line, const char *prompt, size_t plen) {
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD old_mode = 0;
+    if (!GetConsoleMode(hin, &old_mode)) return read_cooked_interactive_line(line);
+    DWORD raw = old_mode & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+    if (!SetConsoleMode(hin, raw)) {
+        /* 拿不到原始模式就退回普通读行，不让交互卡死 */
+        return read_cooked_interactive_line(line);
+    }
+
+    size_t cursor = 0;
+    int last_tab = 0;
+    wchar_t pending_hi = 0;
+    int result = 0;
+    for (;;) {
+        INPUT_RECORD rec;
+        DWORD got = 0;
+        if (!ReadConsoleInputW(hin, &rec, 1, &got) || got == 0) {
+            result = -1;
+            break;
+        }
+        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
+        KEY_EVENT_RECORD *k = &rec.Event.KeyEvent;
+        WCHAR ch = k->uChar.UnicodeChar;
+        WORD vk = k->wVirtualKeyCode;
+        DWORD ctrl = k->dwControlKeyState;
+        int has_ctrl = (ctrl & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+        int has_alt = (ctrl & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
+
+        if (has_ctrl && (vk == 'C' || ch == 3)) {
+            pending_hi = 0;
+            edit_write("^C\r\n", 4);
+            io_flush(ws_io);
+            line->len = 0;
+            if (line->data) line->data[0] = 0;
+            result = -2;
+            break;
+        }
+        if (has_ctrl && (vk == 'D' || ch == 4)) {
+            last_tab = 0;
+            if (line->len == 0) {
+                result = -1;
+                break;
+            }
+            size_t nx = u8_next_pos(line->data, line->len, cursor);
+            if (nx > cursor) {
+                line_replace(line, cursor, nx, "", 0);
+                edit_render(prompt, plen, line, cursor);
+            }
+            continue;
+        }
+
+        if (vk == VK_RETURN || ch == '\r' || ch == '\n') {
+            edit_write("\r\n", 2);
+            io_flush(ws_io);
+            result = 0;
+            break;
+        }
+        if (vk == VK_TAB || ch == '\t') {
+            edit_complete(sh, line, &cursor, prompt, plen, &last_tab);
+            pending_hi = 0;
+            continue;
+        }
+        last_tab = 0;
+
+        if (vk == VK_BACK || ch == 8 || ch == 127) {
+            pending_hi = 0;
+            if (cursor > 0) {
+                size_t pv = u8_prev_pos(line->data, line->len, cursor);
+                line_replace(line, pv, cursor, "", 0);
+                cursor = pv;
+                edit_render(prompt, plen, line, cursor);
+            }
+            continue;
+        }
+        if (vk == VK_DELETE) {
+            pending_hi = 0;
+            size_t nx = u8_next_pos(line->data, line->len, cursor);
+            if (nx > cursor) {
+                line_replace(line, cursor, nx, "", 0);
+                edit_render(prompt, plen, line, cursor);
+            }
+            continue;
+        }
+        if (vk == VK_LEFT) {
+            pending_hi = 0;
+            if (cursor > 0) {
+                cursor = u8_prev_pos(line->data, line->len, cursor);
+                edit_render(prompt, plen, line, cursor);
+            }
+            continue;
+        }
+        if (vk == VK_RIGHT) {
+            pending_hi = 0;
+            if (cursor < line->len) {
+                cursor = u8_next_pos(line->data, line->len, cursor);
+                edit_render(prompt, plen, line, cursor);
+            }
+            continue;
+        }
+        if (vk == VK_HOME || (has_ctrl && (vk == 'A' || ch == 1))) {
+            pending_hi = 0;
+            if (cursor != 0) {
+                cursor = 0;
+                edit_render(prompt, plen, line, cursor);
+            }
+            continue;
+        }
+        if (vk == VK_END || (has_ctrl && (vk == 'E' || ch == 5))) {
+            pending_hi = 0;
+            if (cursor != line->len) {
+                cursor = line->len;
+                edit_render(prompt, plen, line, cursor);
+            }
+            continue;
+        }
+        if (has_ctrl && (vk == 'U' || ch == 21)) {
+            pending_hi = 0;
+            line_replace(line, 0, cursor, "", 0);
+            cursor = 0;
+            edit_render(prompt, plen, line, cursor);
+            continue;
+        }
+        if (has_ctrl && (vk == 'K' || ch == 11)) {
+            pending_hi = 0;
+            line_replace(line, cursor, line->len, "", 0);
+            edit_render(prompt, plen, line, cursor);
+            continue;
+        }
+        if (has_ctrl && (vk == 'W' || ch == 23)) {
+            pending_hi = 0;
+            size_t p = cursor;
+            while (p > 0 && line->data[p - 1] == ' ') p--;
+            while (p > 0 && line->data[p - 1] != ' ') p--;
+            line_replace(line, p, cursor, "", 0);
+            cursor = p;
+            edit_render(prompt, plen, line, cursor);
+            continue;
+        }
+        if (has_ctrl && (vk == 'L' || ch == 12)) {
+            pending_hi = 0;
+            edit_write("\x1b[2J\x1b[H", 7);
+            edit_render(prompt, plen, line, cursor);
+            io_flush(ws_io);
+            continue;
+        }
+
+        if (ch == 0 || ch < 32 || has_alt) continue;
+
+        if (ch >= 0xD800 && ch <= 0xDBFF) {
+            pending_hi = ch;
+            continue;
+        }
+        if (ch >= 0xDC00 && ch <= 0xDFFF) {
+            if (pending_hi) {
+                wchar_t pair[2] = {pending_hi, ch};
+                pending_hi = 0;
+                edit_insert_wchar(line, &cursor, pair, 2);
+                edit_render(prompt, plen, line, cursor);
+            }
+            continue;
+        }
+        if (pending_hi) {
+            edit_insert_wchar(line, &cursor, &pending_hi, 1);
+            pending_hi = 0;
+        }
+        edit_insert_wchar(line, &cursor, &ch, 1);
+        edit_render(prompt, plen, line, cursor);
+    }
+    SetConsoleMode(hin, old_mode);
+    return result;
 }
 
 /* 执行整段脚本缓冲：按行交给词法/语法/执行，单行出错后继续下一行
@@ -348,7 +745,12 @@ static int shell_main(int argc, char **argv) {
             shell_free(sh);
             return 0;
         }
-        if (strcmp(a, "-c") == 0 && argi + 1 < argc) {
+        if (strcmp(a, "-c") == 0) {
+            if (argi + 1 >= argc) {
+                err_literal("winshell: -c: option requires an argument\n");
+                shell_free(sh);
+                return 2;
+            }
             cmd = argv[++argi];
             continue;
         }
@@ -364,12 +766,21 @@ static int shell_main(int argc, char **argv) {
             argi++;
             break;
         }
-        if (a[0] == '-' && a[1]) continue;
+        if (a[0] == '-' && a[1]) {
+            char line[512];
+            snprintf(line, sizeof(line),
+                     "winshell: unknown option: %s\n"
+                     "usage: winshell [-c command] [-i] [script [arguments]]\n",
+                     a);
+            err_literal(line);
+            shell_free(sh);
+            return 2;
+        }
         script = a;
         argi++;
         break;
     }
-    for (; argi < argc; argi++) sv_push(&sh->args, argv[argi]);
+    for (; argi < argc; argi++) astrvec_push(sh->args, argv[argi]);
 
     /* `-i` also applies to `-c` and to scripts, which is what makes alias
        expansion behave the way bash does */
@@ -382,11 +793,11 @@ static int shell_main(int argc, char **argv) {
     ws_io = &io;
 
     if (cmd) {
-        sh->script_name = xstrdup("-c");
+        sh->script_name = astr_new("-c");
         status = shell_exec_line(sh, cmd);
         if (sh->exit_requested) status = sh->exit_code;
     } else if (script) {
-        sh->script_name = xstrdup(script);
+        sh->script_name = astr_new(script);
         HANDLE h;
         if (fs_open_read(script, &h) < 0) {
             char line[1024];
@@ -421,18 +832,24 @@ static int shell_main(int argc, char **argv) {
             }
         } else {
             out("winshell " WS_VERSION " - Linux-compatible shell for Windows\n");
-            out("type `help` for builtins, `exit` to quit\n");
+            out("type `help` for commands, `about` for info, `exit` to quit\n");
+            shell_history_load(sh);
             for (;;) {
                 strbuf prompt;
                 sb_init(&prompt);
                 make_prompt(sh, &prompt);
                 io_write(ws_io, 0, prompt.data, prompt.len);
-                sb_free(&prompt);
                 io_flush(ws_io);
 
                 strbuf line;
                 sb_init(&line);
-                int rc = read_interactive_line(&line);
+                int rc = read_interactive_line(sh, &line, prompt.data ? prompt.data : "", prompt.len);
+                sb_free(&prompt);
+                if (rc == -2) {
+                    /* Ctrl+C 只放弃当前行，回到新提示符 */
+                    sb_free(&line);
+                    continue;
+                }
                 if (rc < 0) {
                     sb_free(&line);
                     out("\n");
@@ -441,15 +858,17 @@ static int shell_main(int argc, char **argv) {
                 }
                 char *trimmed = ws_trim(line.data ? line.data : (char *)"");
                 if (*trimmed) {
-                    int dup = (sh->history.count > 0 &&
-                               strcmp(sh->history.items[sh->history.count - 1], trimmed) == 0);
-                    if (!dup) sv_push(&sh->history, trimmed);
+                    int dup = (astrvec_count(sh->history) > 0 &&
+                               strcmp(astrvec_get(sh->history, astrvec_count(sh->history) - 1),
+                                      trimmed) == 0);
+                    if (!dup) astrvec_push(sh->history, trimmed);
                 }
                 status = shell_exec_line(sh, trimmed);
                 sb_free(&line);
                 if (sh->exit_requested) break;
                 job_reap(sh, 0);
             }
+            shell_history_save(sh);
             io_flush(&io);
         }
     }

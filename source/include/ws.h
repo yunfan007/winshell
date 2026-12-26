@@ -162,7 +162,7 @@ static inline int ws_wputenv(const wchar_t *name, const wchar_t *value) {
 }
 
 #ifndef WS_VERSION
-#define WS_VERSION "1.1.0"
+#define WS_VERSION "1.2.0"
 #endif
 
 /* ------------------------------------------------------------------ memory */
@@ -282,7 +282,9 @@ typedef struct ws_handle {
 } ws_handle;
 
 ws_handle *wh_own(HANDLE h); /* takes ownership; NULL for NULL/INVALID */
+ws_handle *wh_retain(ws_handle *w);
 void wh_release(ws_handle *w);
+HANDLE wh_raw(const ws_handle *w); /* borrowed raw handle; NULL if w is NULL */
 
 /* --------------------------------------------------------------------- fds */
 int fs_read_all(HANDLE h, strbuf *out);      /* returns 0 ok */
@@ -290,9 +292,29 @@ int fs_read_all(HANDLE h, strbuf *out);      /* returns 0 ok */
    with ReadConsoleW, everything else with ReadFile, so callers never mix the
    two species of handle. */
 int fs_read_chunk(HANDLE h, char *buf, size_t cap, size_t *got);
+
+/* Incremental line reader shared by grep/sed/awk. Reads 64 KiB chunks and
+   returns one line at a time (trailing \r stripped, length kept in strbuf so
+   embedded NUL bytes survive for grep -a). has_nul records whether any chunk
+   seen so far contained a NUL byte. */
+typedef struct {
+    HANDLE h;
+    char buf[65536];
+    size_t len, pos;
+    int eof;
+    int has_nul;
+} text_reader;
+
+void text_reader_init(text_reader *r, HANDLE h);
+/* 1 = a line was produced, 0 = EOF, -1 = read error. had_nl reports whether
+   the line ended with a real newline; it may be NULL. */
+int text_reader_line(text_reader *r, strbuf *line, int *had_nl);
 char *fs_read_all_str(HANDLE h);             /* malloc'd, NULL on error */
 int fs_open_read(const char *path, HANDLE *out);     /* "-" => stdin */
 int fs_open_write(const char *path, int append, HANDLE *out);
+int fs_open_write_flags(const char *path, int append, int notrunc, HANDLE *out);
+int fs_open_rdwr(const char *path, HANDLE *out);
+int ws_file_same(const char *a, const char *b);
 void fs_close(HANDLE h);
 int fs_write_all(HANDLE h, const char *data, size_t len);
 int fs_is_stdout_console(void);
@@ -334,6 +356,7 @@ void ws_seterr_from_win32(DWORD err);
 const char *ws_strerror(void);                     /* errno text */
 int ws_file_exists(const char *path);
 int ws_is_dir(const char *path);
+int ws_is_named_pipe_path(const char *path);
 unsigned long long ws_file_size(const char *path);
 int ws_entry_info(const char *path, direntry *e);
 int ws_glob(const char *pattern, strvec *out);     /* pathname expansion */

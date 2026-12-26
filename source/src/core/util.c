@@ -854,8 +854,7 @@ int ws_interrupted(void) { return InterlockedCompareExchange(&g_interrupted, 0, 
    being TerminateThread()'d with live allocations. */
 int ws_cancel_requested(void) {
     if (ws_interrupted()) return 1;
-    if (g_shell && g_shell->cancel &&
-        InterlockedCompareExchange(g_shell->cancel, 0, 0) != 0)
+    if (g_shell && g_shell->cancel && aflag_get(g_shell->cancel) != 0)
         return 1;
     return 0;
 }
@@ -1113,7 +1112,7 @@ int fs_read_all(HANDLE h, strbuf *out) {
         DWORD n = 0;
         if (!ReadFile(h, buf, 65536, &n, NULL)) {
             DWORD err = GetLastError();
-            if (err == ERROR_BROKEN_PIPE) break;
+            if (is_pipe_gone(err)) break;
             ws_seterr_from_win32(err);
             rc = -1;
             break;
@@ -1148,7 +1147,7 @@ int fs_read_chunk(HANDLE h, char *buf, size_t cap, size_t *got) {
     DWORD n = 0;
     if (!ReadFile(h, buf, (DWORD)cap, &n, NULL)) {
         DWORD err = GetLastError();
-        if (err == ERROR_BROKEN_PIPE) return 0; /* the writer went away */
+        if (is_pipe_gone(err)) return 0; /* the writer went away */
         ws_seterr_from_win32(err);
         return -1;
     }
@@ -1203,6 +1202,39 @@ static int dev_map_read(const char *path, HANDLE *out) {
     return -2;
 }
 
+/* 命名管道设备路径（\\.\pipe\name 或 //./pipe/name）：CreateFileW 必须以
+ * OPEN_EXISTING 打开，不能带 CREATE_ALWAYS/OPEN_ALWAYS，也不能参与 umask。 */
+int ws_is_named_pipe_path(const char *path) {
+    if (!path) return 0;
+    int dev = (path[0] == '\\' && path[1] == '\\' && path[2] == '.' && path[3] == '\\') ||
+              (path[0] == '/' && path[1] == '/' && path[2] == '.' && path[3] == '/');
+    if (!dev) return 0;
+    return _strnicmp(path + 4, "pipe\\", 5) == 0 ||
+           _strnicmp(path + 4, "pipe/", 5) == 0;
+}
+
+static HANDLE open_named_pipe_client(wchar_t *w, DWORD access) {
+    for (int attempt = 0; attempt < 50; attempt++) {
+        HANDLE h = CreateFileW(w, access, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (h != INVALID_HANDLE_VALUE) return h;
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            if (WaitNamedPipeW(w, 100)) continue;
+            SetLastError(err);
+            return INVALID_HANDLE_VALUE;
+        }
+        if (err == ERROR_FILE_NOT_FOUND && attempt < 20) {
+            /* the pipe instance may be between CreateNamedPipe and listen */
+            Sleep(10);
+            continue;
+        }
+        SetLastError(err);
+        return INVALID_HANDLE_VALUE;
+    }
+    SetLastError(ERROR_PIPE_BUSY);
+    return INVALID_HANDLE_VALUE;
+}
+
 /* 只读打开文件，共享模式给足（READ|WRITE|DELETE），避免别的进程持有句柄时
  * 打不开。目录与设备名走 dev_map_read 的特殊映射，重解析点不跟随。
  * 失败时把 Win32 码翻成 errno 并返回 -1。
@@ -1225,9 +1257,13 @@ int fs_open_read(const char *path, HANDLE *out) {
         errno = ENOENT;
         return -1;
     }
-    HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = ws_is_named_pipe_path(path)
+                   ? open_named_pipe_client(w, GENERIC_READ)
+                   : CreateFileW(w, GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     xfree(w);
+    if (h != INVALID_HANDLE_VALUE) procsub_note_client_opened(path);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) errno = ENOENT;
@@ -1239,10 +1275,11 @@ int fs_open_read(const char *path, HANDLE *out) {
     return 0;
 }
 
-/* 以写方式打开：append 为真时追加，否则截断。父目录不存在不自动创建，
- * 由调用方决定是否 mkdir -p；失败时设置 errno 并返回 -1。
+/* 以写方式打开：append 为真时追加；notrunc 为真时保留已有内容不截断，
+ * 否则截断。父目录不存在不自动创建，由调用方决定是否 mkdir -p；
+ * 失败时设置 errno 并返回 -1。
  */
-int fs_open_write(const char *path, int append, HANDLE *out) {
+int fs_open_write_flags(const char *path, int append, int notrunc, HANDLE *out) {
     if (!path || strcmp(path, "-") == 0) {
         HANDLE h = dup_owned(ws_io ? ws_io->outh : GetStdHandle(STD_OUTPUT_HANDLE));
         if (h == INVALID_HANDLE_VALUE) return -1;
@@ -1273,12 +1310,23 @@ int fs_open_write(const char *path, int append, HANDLE *out) {
         errno = ENOENT;
         return -1;
     }
+    if (ws_is_named_pipe_path(path)) {
+        HANDLE h = open_named_pipe_client(w, GENERIC_WRITE);
+        xfree(w);
+        if (h == INVALID_HANDLE_VALUE) {
+            ws_seterr_from_win32(GetLastError());
+            return -1;
+        }
+        procsub_note_client_opened(path);
+        *out = h;
+        return 0;
+    }
     int existed = GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
     /* FILE_SHARE_DELETE is what makes POSIX semantics possible: `rm`/`mv` may
        unlink a file another process still has open for writing */
     HANDLE h = CreateFileW(w, GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, append ? OPEN_ALWAYS : CREATE_ALWAYS,
+                           NULL, (append || notrunc) ? OPEN_ALWAYS : CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (h != INVALID_HANDLE_VALUE && append) SetFilePointer(h, 0, NULL, FILE_END);
     xfree(w);
@@ -1291,6 +1339,70 @@ int fs_open_write(const char *path, int append, HANDLE *out) {
     if (!existed) ws_umask_apply(path);
     *out = h;
     return 0;
+}
+
+int fs_open_write(const char *path, int append, HANDLE *out) {
+    return fs_open_write_flags(path, append, 0, out);
+}
+
+/* 以读写方式打开（`<>` 重定向）：文件不存在时创建，存在时不截断。 */
+int fs_open_rdwr(const char *path, HANDLE *out) {
+    wchar_t *w = path_to_win(path);
+    if (!w) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (ws_is_named_pipe_path(path)) {
+        HANDLE h = open_named_pipe_client(w, GENERIC_READ | GENERIC_WRITE);
+        xfree(w);
+        if (h == INVALID_HANDLE_VALUE) {
+            ws_seterr_from_win32(GetLastError());
+            return -1;
+        }
+        procsub_note_client_opened(path);
+        *out = h;
+        return 0;
+    }
+    int existed = GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
+    HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    xfree(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        ws_seterr_from_win32(GetLastError());
+        return -1;
+    }
+    if (!existed) ws_umask_apply(path);
+    *out = h;
+    return 0;
+}
+
+/* 两个路径是否指向同一个文件（POSIX test -ef 的 Windows 实现）。 */
+int ws_file_same(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    wchar_t *wa = path_to_win(a), *wb = path_to_win(b);
+    HANDLE ha = INVALID_HANDLE_VALUE, hb = INVALID_HANDLE_VALUE;
+    if (wa)
+        ha = CreateFileW(wa, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (wb)
+        hb = CreateFileW(wb, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    xfree(wa);
+    xfree(wb);
+    int same = 0;
+    if (ha != INVALID_HANDLE_VALUE && hb != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION ia, ib;
+        if (GetFileInformationByHandle(ha, &ia) && GetFileInformationByHandle(hb, &ib))
+            same = ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
+                   ia.nFileIndexHigh == ib.nFileIndexHigh &&
+                   ia.nFileIndexLow == ib.nFileIndexLow;
+    }
+    if (ha != INVALID_HANDLE_VALUE) CloseHandle(ha);
+    if (hb != INVALID_HANDLE_VALUE) CloseHandle(hb);
+    return same;
 }
 
 /* 关闭句柄并忽略 INVALID_HANDLE_VALUE/NULL，允许对“未打开”的句柄调用。

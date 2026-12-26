@@ -2,12 +2,9 @@
 
 以下是设计上留了口子、尚未实现的方向，按价值排序。它们不是承诺，只是让读者知道边界在哪、往哪扩最省力。
 
-\begin{enumerate}
-  \item \term{增量 \code{sed} 与 \code{grep}}。瓶颈在“读完整流”，改成按块扫描、命中即输出，可让 \code{yes | sed 2q} 立刻退出；需要重写正则引擎的输入接口，不动语法。
-  \item \term{作业控制的真实挂起}。Windows 有作业对象（Job Object），可以暂停整组进程，代价是要为每个作业建对象并处理嵌套。
-  \item \term{补全与历史持久化}。交互体验的最大短板；\code{ReadConsoleW} 已接管输入，加一张前缀树即可，但要处理中文与宽字符的光标定位。
-  \item \term{多用户与域账户}。\code{sudoers.txt} 已支持按名称或 SID 列账户，缺的是域环境下的组展开与实测条件。
-\end{enumerate}
+原路线图中的两项（进程替换、作业控制的真实挂起）已分别在第二十二、二十三轮落地：进程替换 \code{<(...)} 与 \code{>(...)} 用每进程单实例命名管道实现真实流式语义，见第 5、6 章；作业控制挂起用每作业的 Windows 作业对象冻结整棵子进程树，见第 6 章。当前没有已列出但尚未实现的路线图条目；仍明确不支持的是 Windows 无法支撑的 \code{trap}/POSIX 信号/完整进程组语义，以及 \code{awk} 真正的嵌套数组 \code{a[i][j]}、\code{coproc} 等扩展（见第 12 章）；\code{awk} 的多字符/正则 \code{RS} 与 \code{RT} 已在第二十五轮补齐，变量属性、只读保护与 nameref 引用已在第二十六轮补齐，整数/大小写属性、\code{declare +x/+i/+l/+u} 清除、\code{declare -f/-F} 函数查看、\code{export -n} 取消导出与数组基名标量访问已在第二十七轮补齐，数组算术/动态下标与显式下标复合赋值、\code{\$\{!arr[@]\}} 键枚举、\code{\$\{arr[idx]:=v\}} 默认赋值、nameref 数组以及 \code{declare -t/+t} 与 \code{declare +n} 已在第二十八轮补齐，\code{declare/local -a/-A} 数组属性、关联数组、空数组基元数据、\code{+a/+A} 清除规则与局部数组帧恢复已在第二十九轮补齐，第三十轮加入 \code{about}、\code{fortune}、\code{cowsay} 三个关于与娱乐命令（仍保留 \code{export -f} 函数导出、显式负下标错误状态、\code{declare +nt} 边缘 trace 细节等后续项，见第 12 章）。
+
+\code{sudoers.txt} 的组条目（\code{\%组名}、\code{\%DOMAIN\textbackslash 组名}、\code{\%S-1-...}）与域账户规范化匹配已在第十四轮补齐，见第 6 章；域环境下真实域组的回归仍需一台加入域的机器，目前只做到本机令牌上的组展开自检与文档如实标注。
 
 % ================================================================ 附录
 \appendix

@@ -15,7 +15,7 @@ ARC 统计 & \code{\$env:WS\_ARC=1; .\textbackslash build\textbackslash winshell
 守护进程自检 & \code{winshelld.exe --selftest} \\
 安装状态核查 & \code{winshell-installer.exe --check} \\
 重新生成图标 & \code{python .\textbackslash scripts\textbackslash make\_icon.py} \\
-编译本文档 & 在 \file{source/tex/manual} 下执行 \code{xelatex winshell-manual.tex}（跑两遍出目录） \\
+编译本文档 & 在 \file{source/tex/manual} 下执行 \code{xelatex winshell-manual.tex}（至少两遍，直到交叉引用稳定；\code{build-menu.ps1} 会自动处理） \\
 \bottomrule
 \end{tabularx}
 \end{table}

@@ -2,7 +2,7 @@
 
 \section{覆盖策略}
 
-104 个 applet 按 Linux 使用频率挑选，分三类处理：
+107 个 applet 按 Linux 使用频率挑选，分三类处理：
 
 \begin{enumerate}
   \item \term{完整实现}：语义在 Windows 上可完整表达，逐选项对齐 GNU（\code{ls}、\code{cat}、\code{sort}、\code{find}、\code{sed}、\code{sha256sum} 等）。
@@ -14,7 +14,7 @@
 
 \begin{table}[htbp]
 \centering\small
-\caption{104 个 applet 的分类}
+\caption{107 个 applet 的分类}
 \begin{tabularx}{\linewidth}{@{}l l X@{}}
 \toprule
 \textbf{类别} & \textbf{数量} & \textbf{命令} \\
@@ -27,13 +27,26 @@
 文本整形与胶水 & 6 & \code{xargs paste comm join fmt column} \\
 计算与数值 & 3 & \code{bc factor numfmt} \\
 查找与工具 & 10 & \code{find expr timeout shuf env printenv which whereis sh man} \\
+关于与娱乐 & 3 & \code{about fortune cowsay} \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 每个 applet 都是同一个 exe 里的函数，通过 \file{registry.c} 的表分派：表里登记名称、入口、分类与一句中文摘要，\code{help} 直接读这张表，因此不会出现“帮助里有、实际没有”的情况。
 
-\section{39 个内建}
+\subsection{关于与娱乐命令}
+
+第三十轮新增三个 WinShell 自带的 applet，放在 \file{src/applets/fun.c}，不属于 GNU coreutils：
+
+\begin{itemize}
+  \item \code{about}：打印版本、作者、协议（DOCA 1.0）、仓库地址、运行平台与实时的“内建 + 外部命令”数量；\code{about -s/--short} 输出适合放进提示符或脚本的一行摘要。输出全部来自编译进程序的常量与注册表统计，不联网。
+  \item \code{fortune}：内置 36 条中英文短句（古籍名句与程序员幽默），默认随机输出一条；\code{fortune -i 编号}（也可写 \code{-i20}）固定输出第 N 条，\code{fortune -l} 列出全部短句及编号。它不读取外部 fortune 数据库。
+  \item \code{cowsay}：把命令行文本（空格连接）或标准输入放进对话气泡，再画一只 ASCII 小牛；\code{fortune \textbar{} cowsay} 是经典组合。\code{-W 列宽} 自定义气泡宽度（默认 40），\code{-n} 关闭自动折行；没有参数且标准输入是终端时使用内置问候语，不空等 EOF。
+\end{itemize}
+
+\code{cowsay} 的折行按 UTF-8 粗略显示宽度实现：CJK 全角字符占 2 列、组合记号占 0 列，优先在空格处断开，中文没有空格时在字符边界断开；TAB 展开为 4 个空格，CRLF/CR 统一为 LF，并丢弃末尾换行。合法文本经过多行折行后可以完整还原，不会丢字或截断长词。
+
+\section{48 个内建}
 
 内建命令在 shell 进程内执行，能改变 shell 自身状态（当前目录、变量、作业），因此不能作为 applet。
 
@@ -45,20 +58,20 @@
 \textbf{内建} & \textbf{说明} \\
 \midrule
 \code{cd pwd} & 切换/打印工作目录；\code{cd -} 回上一个目录，\code{cd} 无参数回家目录 \\
-\code{echo printf} & 输出；\code{printf} 支持 \code{\%s \%d \%x \%o \%c \%b} 与宽度精度 \\
-\code{export unset set shift} & 变量与参数管理；\code{set} 无参数列出全部变量 \\
+\code{echo printf} & 输出；\code{printf} 支持标志、宽度/精度、\code{*} 动态宽度、\code{\%b} 转义（含 NUL）与非法数值校验 \\
+\code{export unset declare typeset readonly} & 变量、属性与参数管理；\code{declare -i/-l/-u/-t} 整数/大小写/trace 属性、\code{+n/+x/+i/+l/+u/+t} 清除与解除引用、\code{-f/-F} 列函数、\code{export -n} 取消导出，\code{unset -v/-f/-n} 区分变量、函数与引用；\code{set} 无参数列出全部变量 \\
 \code{alias unalias} & 别名；仅交互模式展开 \\
 \code{type history} & 判断命令来源（函数/内建/applet/外部）、显示命令历史 \\
 \code{source .} & 在当前 shell 里执行脚本（不新建副本） \\
-\code{test [} & 文件、字符串、数值比较；\code{[} 要求以 \code{]} 结尾 \\
-\code{read} & 从标准输入读一行，按 \code{IFS} 切分到变量，支持 \code{-r} \\
+\code{test [} & 文件、字符串、数值比较；\code{[} 要求以 \code{]} 结尾；\code{-v}/\code{-R} 检查变量已设置与 nameref \\
+\code{read} & 从标准输入读取并按 \code{IFS} 切分到变量，支持 \code{-r}、\code{-p}、\code{-n}、\code{-d}；无变量名写入 \code{REPLY} \\
 \code{eval exec} & 二次求值；\code{exec} 用命令替换当前 shell，无命令时把重定向永久装进当前 shell \\
 \code{exit logout} & 退出；\code{logout} 仅登录 shell 语义 \\
 \code{jobs fg bg wait} & 后台作业查看、等待与接管 \\
-\code{command compgen help} & 绕过函数直接找命令、按前缀生成补全候选；\code{help} 中文摘要 \\
+\code{command compgen complete compopt help} & 绕过函数直接找命令、生成补全候选、登记或调整可编程补全；\code{help} 中文摘要 \\
 \code{true false :} & 恒定成功/失败/空操作 \\
 \code{umask sudo su} & 权限掩码；提权执行与 root 会话 \\
-\code{local return break continue} & 函数帧、返回值、循环控制（可带层数） \\
+\code{local return break continue} & 函数帧、返回值、循环控制（可带层数）；\code{local} 支持 \code{-p/-n/-r/-x} 与无值“未设置”局部 \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -71,7 +84,7 @@
 
 \subsubsection{身份映射}
 
-Windows 的访问令牌里没有 uid/gid，只有 SID。\file{ident.c} 取 SID 的末级 RID 作为 uid（本机 \code{S-1-5-21-...-1001} → \code{1001}），主组取令牌默认组的 RID（\code{None} → \code{513}），\code{groups} 列出令牌里全部组的 RID 与名称。这是真实值，但不是 POSIX 语义：不能用它做跨机器的权限判断，也不支持 \code{id <user>}。手册页里写明了这一点。
+Windows 的访问令牌里没有 uid/gid，只有 SID。为了让输出稳定可读，\file{ident.c} 把当前账户折叠成单一身份：\code{uid=1000}、\code{gid=100}、组名 \code{users}，用户名取账户名，\code{groups} 只列出 \code{users} 这一个组。数字是固定常量而不是 SID 的末级 RID，这样同一账户在不同机器上的输出一致；它不能用于跨机器的权限判断，也不支持 \code{id <user>}。手册页里写明了这一点。
 
 \subsubsection{umask 与模式位}
 
@@ -84,5 +97,215 @@ Windows 的访问令牌里没有 uid/gid，只有 SID。\file{ident.c} 取 SID �
 \subsubsection{ps 与 free}
 
 \code{ps} 通过 \code{CreateToolhelp32Snapshot} 枚举进程，\code{TIME} 用 \code{GetProcessTimes} 的内核加用户态累计值，\code{RSS} 用 \code{GetProcessMemoryInfo} 的工作集；\code{TTY} 一律 \code{?}。\code{free} 用 \code{GlobalMemoryStatusEx} 的物理内存与提交量，列名与 Linux 对齐但语义是 Windows 的（例如 \code{buff/cache} 列恒为 0，因为没有对应概念，手册里注明）。
+
+\subsubsection{深度选项回归补齐的语义}
+
+一轮覆盖全部 143 条命令选项的回归暴露并修掉了一批“文档写了、实现没做”或只在小样例下碰不到的缺陷：词法器不再把超过 \code{INT_MAX} 的普通十进制单词（如 \code{touch -t 202001020304.05} 的时间戳）误判为文件描述符；\code{awk} 的 \code{if(}/\code{while(}/\code{for(} 在关键字与左括号之间没有空格时也能识别；\code{dd} 把匿名管道的 \code{ERROR\_BROKEN\_PIPE} 当作 EOF 而不是读错误，并真正实现 \code{conv=notrunc} 与 \code{status=noxfer}；\code{find -delete} 连命令行给出的根一起后序删除且默认不打印，根不存在或删除失败返回非零；\code{md5sum}/\code{sha*sum} 补齐 \code{-c}/\code{--status}/--quiet/--tag 清单校验；\code{join -a/-v} 输出未配对行的完整字段而不只是键；\code{ls} 的链接数取真实硬链接数、\code{-F} 识别执行位与符号链接、\code{-l} 标注 \code{->} 目标、单文件也支持 \code{-h}；\code{readlink -n}、\code{touch -a/-m}、\code{du --max-depth=N}（根深度为 0）与 \code{df -T} 文件系统类型均已落地。全部用例（四组共 565 条断言）在发布前重新跑通；其中 \code{fmt -w 10} 的旧断言按贪心断行编写，第五轮已更新为与 GNU 一致的代价最优断行结果。
+
+\subsubsection{第五轮差分回归补齐的语义}
+
+第五轮把 99 条 Shell 用例对 Git Bash、223 条 applet 用例对 GNU 工具做独立差分，并逐项修复真实差异：算术表达式重写短路、三目、逗号、赋值与 \code{quiet} 副作用跳过，\code{\$((1+))} 等语法错误在非交互模式按 Bash 中止；花括号区间补零 \code{\{01..03\}}；\code{cd --}/多操作数、\code{return} 在函数外返回 2、\code{type -p/-P/-t} 与函数识别、\code{read} 的 IFS/\code{-d}/\code{-n}/EOF/REPLY、\code{printf} 标志/\code{*}/\code{\%b}/非法数字、\code{command -v/-V/-p/--}、前缀赋值延迟到展开后应用并恢复、fd≥3 重定向失败报错、\code{export} 未赋值变量保持 unset 状态。applet 侧修复 \code{grep -m/-a/-I}、\code{wc} 标准输入列宽、\code{sed} 的 \code{s///N}、无末尾换行、\code{2\textasciitilde 2} 步进地址、保持空间 \code{h/H/g/G/x} 与 \code{N}、\code{head -c N /dev/zero} 直接生成零字节、\code{sort}/\code{uniq}/\code{nl}、\code{chmod a+X}、\code{realpath -m}、\code{du -d}、\code{truncate -r}、\code{cp}/\code{mv} 的 \code{-t/-T/-P/-L/-d}、\code{stat --printf/-t} 与 \code{\%W/\%t/\%T/\%o}、\code{tree -s}、\code{diff} 行号/缺换行/\code{-s}、\code{cmp -i/-n}、\code{base64 -i}、\code{od -t ...z} 与字符列对齐、\code{xxd -i}、\code{xargs -E/-d}、\code{paste} 操作数预检、\code{fmt -s} 与代价最优断行、\code{join} 重复键/\code{-o auto}、\code{sum -s} SysV 校验和、\code{numfmt} 的 \code{iec-i}/\code{--padding}/\code{--field}/\code{--header}、\code{date} 自实现格式（\code{\%F/\%T/\%R/\%V/\%G/\%z} 等）、\code{find -depth/-prune/-printf/-regex} 与显式 \code{-print} 抑制默认打印、\code{awk} 的左值自增/三元/数组 \code{in}/\code{delete}/\code{length}/\code{sub}/\code{gsub}/\code{for} 与正则 \code{-F}；\code{cat} 读取与标准输出相同的文件时按 GNU 报 input file is output file。最终 Shell 差分剩 5 项均为 Bash/MSYS 环境语义或可选输出差异，applet 差分剩 10 项均为 Git Bash 缺命令或 symlink/chmod 环境差异；四组历史回归共 565 条断言全部通过。
+
+\subsubsection{最终命令自查补齐的语义}
+
+发布前的最后一轮面向全部命令做独立探测，并与 Git Bash/GNU 工具逐项对照，又修复了一批长期存在于常用路径上的细节缺陷：\code{read} 在未加 \code{-r} 时正确处理行尾奇数个反斜杠的续行（反斜杠与换行一并删除后继续读下一行，偶数个反斜杠仍是转义后的字面反斜杠，EOF 前孤立的续行反斜杠被丢弃且状态仍为失败）；\code{find -exec ... +} 把批次中的每个路径分别展开为独立参数，而不是把所有路径拼成一个被引号包裹的字符串；\code{expr match 字符串 正则} 关键字形式落地，与 \code{:} 共用同一套从串首锚定的 BRE 匹配实现；\code{whereis} 对内置 applet 回退输出承载它的 \code{winshell.exe} 路径；\code{awk} 支持 \code{\$0..\$N} 字段左值，给字段赋值后按 \code{OFS} 重建 \code{\$0}（\code{\$0} 赋值则按 \code{FS} 重新切分，越界赋值补齐空字段）；\code{sed} 的全局替换按 GNU 规则处理空匹配——紧邻上一处非空匹配结尾的空匹配被忽略，非全局替换在首次匹配后立即停止；\code{basename -a} 真正把每个操作数都当作路径输出。上述修复在三档内存检测的 ARC 模式下运行，结束统计为 \code{0 live blocks / 0 bad frees / 0 live / 0 bad / 0 cyclic}；四组历史回归（76 + 124 + 104 + 261 条断言）、\code{scripts/verify.ps1} 与两条差分脚本均在修复后重新通过。
+
+随后又补齐了上一轮明确列为未实现的两处缺口。\code{[[ expression ]]} 条件表达式已完整落地：词法器在命令起始位置（含 \code{if/while/until/then/else/elif/do/!} 与 \code{\&\&}/\code{||} 之后）把整个 \code{[[ ... ]]} 捕获为原文，转义、单双引号、\code{\$\{\}}、\code{\$()} 与反引号内的 \code{]]} 不提前闭合；运行期由 \code{cond.c} 解析求值，支持 \code{||}/\code{\&\&}/\code{!} 与圆括号分组、字符串比较 \code{==}/\code{=}/\code{!=}（右侧按通配模式，带引号或反斜杠转义的部分按字面字符）、\code{<}/\code{>}、扩展正则 \code{=~}（右侧未引号部分保持正则元字符，整体加引号则按字面匹配）、数值比较 \code{-eq/-ne/-lt/-le/-gt/-ge}（两侧按算术表达式求值）以及文件测试 \code{-e/-f/-d/-L/-h/-s/-r/-w/-x/-z/-n/-v/-o/-ef/-nt/-ot}；空表达式 \code{[[ ]]} 为假，语法错误与非法正则返回状态 2。\code{type} 与 \code{command -V} 遇到函数时不再只打印类型，而是用 AST 打印器把函数体按缩进源码完整回显；\code{readlink} 对齐 GNU 的单操作数语义，多操作数报 \code{extra operand} 并返回 1，非符号链接静默返回 1。修复后 99 条 Shell 差分剩 3 项、223 条 applet 差分剩 9 项，均为前述 Bash/MSYS 环境差异；四组历史回归仍为 565 条断言全部通过。
+
+\subsubsection{第六轮差分回归补齐的语义}
+
+第六轮又新建 237 条差分用例，覆盖 Shell 控制流、重定向、通配与一批 applet 的长尾选项。修复内容：\code{continue N} 在嵌套循环中真正按层数跳出；重定向支持 \code{>|} 强制覆盖、\code{<>} 读写打开以及 \code{set -C}/\code{set -o noclobber} 禁止覆盖已有文件；\code{\$(<文件)} 直接读取文件内容；新增 \code{shopt} 内建及 \code{nullglob} 选项，并在 \code{set} 中接入 \code{-C}；\code{test}/\code{[} 与 \code{[[} 支持 \code{-ef} 判断两路径是否同一文件（按卷序列号与文件索引比较）。\code{touch -t/-d} 现在按 \code{TZ} 环境变量解释时间；\code{head} 支持 \code{-n -N} 与 \code{-c -N}（含 \code{-0}）保留末尾之外的语义；\code{cut -d} 校验分隔符必须是单字符；\code{tr -t} 把第一集合截断到第二集合长度；\code{tac} 接受多个文件；\code{nl -b n} 不编号行也保留原文且不丢内容；\code{fold -w} 按列宽正确计入制表符与退格；\code{cmp -b} 输出字节与字符对照；\code{diff} 支持 \code{-w}（忽略空白）、\code{-B}（忽略纯空白行块）、\code{-r}（递归目录，按 GNU 风格打印 \code{diff -r ...} 头）与 \code{-N}（缺失文件按空文件比较）；\code{numfmt} 支持 \code{--invalid=ignore/warn/fail}；\code{find -printf \%P} 输出相对起始根目录的路径，\code{-quit} 在首个命中后停止遍历；\code{paste -z/--zero-terminated} 以 NUL 分隔记录；\code{iconv} 支持 \code{//IGNORE}（丢弃非法 UTF-8 字节）与 \code{//TRANSLIT} 后缀；\code{ls} 在多个操作数时先列普通文件再列目录；\code{chmod}/\code{chown}/\code{chgrp} 对不存在文件直接报 \code{No such file or directory}，不再误发提权提示。修复后 237 条差分剩 9 项，均为 Git Bash/MSYS 环境语义差异（stdin 校验和的 \code{*} 标记、chmod 权限位、\code{ln -sf} 更新、\code{env -i} 查找路径、\code{cd -} 路径格式与可执行位标记），四组历史回归与 \code{verify.ps1} 全部通过。
+
+\subsubsection{第七、八轮差分回归补齐的语义}
+
+第七轮以 205 条 Shell 与 applet 差分用例继续核对，补齐了此前缺失的常用能力：\code{read -a 数组} 按 \code{IFS} 切分并写入 \code{arr[i]}，参数展开支持 \code{\$\{arr[i]\}}、\code{\$\{arr[-1]\}}、\code{\$\{arr[@]\}} 与 \code{\$\{\#arr[@]\}}；新增 \code{let} 与 \code{getopts} 内建，后者支持组合选项、粘连参数、显式参数列表、静默模式与 \code{OPTIND/OPTARG}；\code{ls} 多操作数先列普通文件再列目录并按名字排序；\code{diff -B} 只忽略真正的空行；\code{numfmt} 重写字段列表、\code{--invalid=abort/warn/ignore/fail} 与行尾文本保留；\code{iconv -c} 与 \code{//IGNORE} 丢弃非法 UTF-8 字节；\code{shopt} 输出宽度对齐 Bash；\code{df} 表头间距与 GNU 一致。
+
+第八轮再新增 127 条差分与 59 条自测断言，覆盖之前没有对照工具或未触达的长尾行为：\code{unset 数组名} 会连全部 \code{arr[i]} 元素一起清掉；\code{let} 语法错误按 Bash 返回 1；新增 \code{builtin} 内建，可绕过同名函数只调用内建实现；\code{sed} 处理多个文件时按文件边界断开记录（前一个文件无末尾换行也不会与下一个文件粘成一行），同时行号与 \code{\$} 仍按整条流计算；\code{awk} 实现 \code{split(字符串, 数组, 分隔符)} 并支持默认 \code{FS} 与正则分隔；\code{tr -ds 集合 ""} 接受空第二集合；\code{base64 -d} 只忽略换行，对空格/制表符等非法字符先吐出已凑出的部分字节再报错退出 1；\code{stat -L/--dereference} 可用；\code{ls -t/-S} 对多个操作数也按时间/大小排序；\code{df -m} 以 1M 块显示并给出对应表头；\code{timeout} 修正为默认固定返回 124，只有 \code{--preserve-status} 才返回 \code{128+信号}，时长为 0 时不启用计时，并支持 \code{--signal} 与 \code{--kill-after}；\code{find -delete} 显式隐含 \code{-depth}，确保空目录可在后序中删除根；\code{iconv -c} 丢弃非法序列时仍以状态 1 报告输入非法；\code{uptime} 增加 \code{-p/--pretty} 与 \code{-s/--since}；\code{tree} 支持 \code{--noreport}。\code{man} 手册同步补齐 \code{let}、\code{getopts}、\code{builtin}、\code{uptime}、\code{timeout}、\code{tree} 的新选项，\code{man --verify} 覆盖 148 条命令无重复。
+
+修复后的差分结果是：第八轮 127 条仅剩 3 项 Git Bash 环境差异（其 \code{chmod} 在 NTFS 上不持久、组名映射为 \code{UNKNOWN}），第七轮 205 条剩 16 项既有的环境/约定差异，第六轮 237 条剩 10 项环境差异；四组历史回归（76 + 124 + 104 + 262 条断言）全部通过，\code{scripts/verify.ps1} 通过。新功能路径在 \code{WS_MEMCHECK=1/2/3} 三档内存检测下运行，结束统计均为 \code{heap: 0 live blocks / 0 bad frees} 与 \code{arc: 0 live / 0 bad / 0 cyclic}。
+
+\subsubsection{第九轮补齐的数组赋值、stat 与历史持久化}
+
+本轮清点并补上了语法层与内建层最后几处显式缺口。数组赋值已经完整落地：词法器在 \code{NAME=} 或 \code{NAME+=} 紧跟 \code{(} 时把括号内的元素词收集为复合数组字面量（支持引号、参数/命令替换、算术与花括号展开、跨行元素），解析器统一用同一套左值语法识别标量赋值、追加赋值 \code{NAME+=}、下标赋值 \code{NAME[idx]=} 与复合数组赋值；\code{arr=(one "two three" four)} 会按元素展开并清除旧元素，\code{arr+=(...)} 追加到当前最大下标之后，\code{arr[idx]=v} 与 \code{arr[idx]+=v} 支持算术下标和负数下标（相对最大下标定位），\code{arr=()} 清空数组，\code{arr[5]=z} 保留稀疏空洞。参数展开方面，\code{"\$\{arr[@]\}"} 在双引号内逐元素生成独立字段，\code{"\$\{arr[*]\}"} 用 \code{IFS} 首字符连接，未加引号的数组展开逐元素切分并参与通配，前缀与后缀分别贴到首尾元素；\code{x+=bar} 也支持标量字符串追加。作为前缀的数组赋值（\code{arr=(...) cmd}）会在命令结束后按快照恢复旧数组，不污染父环境。
+
+\code{stat} 现在真正按 POSIX 默认显示符号链接本身：\code{\%F} 输出 \code{symbolic link}，\code{\%N} 输出 \code{'l' -> 'f'}，\code{\%s} 为链接目标文本长度；\code{-L/--dereference} 不再是无操作，而是读取目标句柄给出目标的类型、大小与时间。\code{which -a} 会按 \code{PATH} 顺序列出所有命中（尝试 \code{PATHEXT} 中每个扩展名），未命中仍返回 1；\code{rm} 修复了悬空符号链接因 \code{GetFileAttributesW} 失败而被 \code{-f} 静默忽略的问题，改为通过重解析点检测后直接删除链接本身。交互式历史新增跨会话持久化：启动时从 \code{\$HISTFILE} 载入（未设置时使用 \code{\textasciitilde/.winshell\_history}），退出时写回；\code{history} 内建补充 \code{-d 偏移}（支持负数）、\code{-w/-a/-r [文件]} 与 \code{-s 文本}，手册与文档中过时的“\code{[[ ]]} 未实现/历史不落盘”表述一并修正，\code{awk} 手册页补上 \code{split}。
+
+定向差分中数组赋值、稀疏数组、引用与追加、\code{stat}/\code{stat -L}、\code{which -a} 与 Bash/GNU 输出逐行一致；第八轮 127 条差分仍仅剩 3 项 Git Bash 环境差异，59 条自测全部通过，第七轮 205 条剩 16 项历史环境差异，第四组回归 262 条全部通过，\code{scripts/verify.ps1} 通过，新路径在三档 \code{WS_MEMCHECK} 下均为 \code{0 live blocks / 0 bad frees / 0 live / 0 bad / 0 cyclic}。
+
+\subsubsection{第十轮补齐增量 grep/sed 流式处理}
+
+\code{grep} 与 \code{sed} 过去会把标准输入整段读入后再处理，因此 \code{yes | sed 2q}、\code{yes | grep -m 1 y} 这类管道会一直等到上游结束，遇到无限输入就挂死。本轮在 \code{applets/text.c} 中加入按块读取、按行交付的 \code{text\_reader}：\code{grep} 的普通文本输入（标准输入与文件操作数，\code{-a/-I} 仍整读以判断二进制）逐行匹配，\code{-m} 达到上限、\code{-q} 命中或 \code{-l/-L} 足以判定后立刻停止；\code{-A/-B/-C} 上下文通过环形缓冲保存前文并实时输出后文，\code{-n/-o/-c} 与无末尾换行、CRLF 行为保持一致。\code{sed} 的标准输入改为单行前瞻的流式执行，脚本不含 \code{\$} 时不做额外预读，\code{q} 与 \code{N} 到末行后立即结束；模式空间、保持空间、\code{N} 的多行拼合、范围地址与 \code{2a/2c} 等延迟输出均与整读路径一致，真正需要判断末行的 \code{\$} 地址才额外预读一行。
+
+验证方面，新建 45 条增量差分用例（含上下文、\code{-m2 -A2} 尾随上下文、\code{-q}、无末尾换行、CRLF、\code{sed} 的 \code{\$}/\code{N}/\code{q}/保持空间/步进地址与两条无限管道）与 Git Bash/GNU 逐项比对全部一致；127 条第八轮差分仍剩 3 项环境差异，59 条自测、四组历史回归（76 + 124 + 104 + 262 条）与 \code{scripts/verify.ps1} 全部通过；新增流式路径在三档 \code{WS\_MEMCHECK} 下均为 \code{0 live blocks / 0 bad frees} 与 \code{0 live / 0 bad / 0 cyclic}。\code{man} 的 \code{grep}/\code{sed} 页与手册中“仍整读输入”的旧表述一并更新。
+
+\subsubsection{第十一轮补齐可编程补全}
+
+本轮补上了 bash 风格的可编程补全。新增 \code{complete}、\code{compopt} 两个内建，并把 \code{compgen} 重写为共用同一套候选引擎：支持 \code{-a/-b/-c/-d/-e/-f/-k/-v} 与 \code{-A alias|builtin|command|directory|file|function|keyword|variable|export} 九类来源，\code{-W} 词表、\code{-P/-S} 前后缀、\code{-X} 包含/排除过滤；\code{-F 函数} 会把 \code{COMP\_WORDS} 数组、\code{COMP\_CWORD}、\code{COMP\_LINE}、\code{COMP\_POINT} 注入当前 shell，调用结束后读取 \code{COMPREPLY}，并把命令词、当前词、前一个词作为 \code{\$1}、\code{\$2}、\code{\$3} 传入；\code{-C 命令} 在子 shell 中执行并通过 \code{shell\_capture} 收集逐行输出。规格表支持命令专属规格、\code{-D} 默认规格、\code{-E} 空行规格和 \code{-I} 行首规格，命令专属优先；本轮首版支持 \code{bashdefault}、\code{default}、\code{dirnames}、\code{filenames}、\code{nosort}、\code{nospace}、\code{plusdirs} 七个补全选项，\code{-G}、\code{fullquote}/\code{noquote} 以及 \code{filenames} 的目录尾斜杠在第十五轮补齐（见下文）。交互 TAB 补全在变量补全之后、路径补全之前接入规格引擎，规格带 \code{bashdefault} 或未命中时回退到原有内建策略；补全函数执行期间调用 \code{compopt} 可修改本次补全的选项，结果通过 \code{comp\_active\_opts} 与 \code{comp\_result\_opts} 传回引擎。
+
+差分与边界验证：新建 29 条 \code{complete -p}/\code{compopt}/\code{compgen} 与 Git Bash 的差分用例全部一致；另写直接链接真实 Shell 对象的 C 测试驱动调用 \code{shell\_complete\_token} 验证交互路径，56 条断言全部通过，覆盖 \code{-W}、\code{-P/-S}、\code{-X}、\code{-o nospace/default/dirnames/plusdirs/bashdefault/nosort}、\code{-F} 回调与上下文、函数标准输出吞掉、\code{compopt} 当前补全、\code{-C} 回调、\code{-D/-E/-I} 及 \code{compgen} 退出码（无候选返回 1）。驱动在 \code{WS\_MEMCHECK=1/2/3} 三档内存检测下均为 \code{heap: 0 live blocks / 0 bad frees} 与 \code{arc: 0 live / 0 bad / 0 cyclic}。本轮当时已知的限制（\code{complete -G} 明确报不支持、\code{compopt} 暂不含 \code{fullquote}/\code{noquote}）已在第十五轮补齐。\code{man} 新增 \code{complete}、\code{compopt} 页并重写 \code{compgen} 页，\code{winshell} 页同步说明可编程补全入口。
+
+\subsubsection{第十二轮补齐 sed 与 tail 的剩余流式路径}
+
+本轮继续清理“会先把整段输入读进内存”的命令路径。\code{sed} 的非就地模式不再把多个文件拼进一个大缓冲区，而是由 \code{sed\_src} 按顺序惰性打开操作数、\code{text\_reader} 按 64 KiB 块逐行交付：行号与 \code{\$} 仍按跨文件的连续流计算，前一个文件缺少末尾换行时在文件边界补记录分隔，\code{q} 命中后立即停止且不再读取后续文件，打开或读取失败的报错与状态码 2 保持 GNU 风格。\code{-i} 同样改为流式：先把结果写入临时文件，再按 64 KiB 块抄回目标文件，源文件和临时输出都不再整读；失败时保留原文件不改写。顺带修正了末行无换行时的输出细节：\code{p}/\code{s///p}/默认打印共用一套延迟换行规则，\code{printf z | sed -n p} 只输出 \code{z} 而不多补换行，\code{p;p} 与 \code{aX} 仍按 GNU 规则在需要处补换行；旧的整读函数 \code{sed\_run} 已删除。
+
+\code{tail} 改为按 64 KiB 块读取：\code{-n +N} 与 \code{-c +N} 边读边输出；\code{-n N} 用环形行缓冲只保留最后 N 行（按实际行数动态增长，不会因 N 很大而预分配巨量内存）；\code{-c N} 用固定字节窗口只保留最后 N 字节并延迟压缩迁移；\code{-f} 在输出初始窗口后从已读位置继续轮询文件增长、实时输出追加内容，也能检测截断重写。空文件、无末尾换行、长行跨块、多文件头与 \code{-q/-v} 均保持原行为。
+
+验证方面，新增 \code{sed} 多文件/无末尾换行/范围/持有空间/\code{q}/\code{N} 等 31 条 GNU 差分用例全部一致；\code{sed -i} 的改写、范围删除、\code{-i.bak}、\code{N} 合并、缺文件与无末尾换行 7 条全部一致；\code{tail} 的默认、\code{-n}/\code{-c}、\code{+N}/负数/0、多文件、\code{-q/-v}、标准输入、7 万字节长行跨块与 5000 行环形覆盖 42 条全部一致，\code{tail -f} 的初始输出与两次追加内容经进程级测试逐字节一致。上述命令在 \code{WS\_MEMCHECK=1/2/3} 三档内存检测下共 42 组运行全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, 0 bad, 0 cyclic}；第十轮流式差分 45/45、第十一轮补全差分 29/29、第五至八轮历史差分保持基线、59 条自测、四组命令回归（76 + 124 + 104 + 262 条断言）与 \code{scripts/verify.ps1} 全部通过。\code{man} 的 \code{sed}/\code{tail} 页已同步更新。
+
+\subsubsection{第十三轮补齐 grep -a/-I 与 awk 的流式路径}
+
+这一轮把路线图里剩余的输入流式项收掉：\code{grep -a/-I} 与 \code{awk} 不再整读文件。\code{text\_reader} 从 \code{text.c} 提到 \code{include/ws.h} 与 \code{helpers.c}，grep、sed、awk 共用同一套 64 KiB 分块逐行读取，并新增 \code{has\_nul} 记录已读块中是否出现 NUL。
+
+\code{grep} 删除了旧的整读函数 \code{grep\_stream}，文件与标准输入统一走逐行路径。\code{-a} 用 \code{strbuf.len} 作为行长度，不再在 NUL 处截断，匹配、\code{-n/-o/-v/-m/-c/-l/-L/-C} 以及上下文环形缓冲都按原始字节工作；\code{-I} 在当前读取块中看到 NUL 即停止该文件，把计数与返回值按 0 处理，已经输出的早期匹配不撤回——这与 GNU 分块扫描的可观察行为一致，也修正了此前对无限文本流执行 \code{grep -I -m1} 时会等待 EOF 的问题。同时按 GNU 修正了 \code{-a}/\code{-I} 同时出现时“后写者生效”，读取错误现在会报错并置状态 2。
+
+\code{awk} 的输入循环改为逐行流式处理：\code{BEGIN}/\code{END}、模式-动作、NR/FNR/FILENAME、字段切分与原语义保持一致，\code{exit} 触发后立即停止读取；输入文件打不开或读失败时按 GNU 立即以状态 2 终止，不再继续后续文件或执行 \code{END}。顺带修正了差分测试暴露的三处既有偏差：默认 \code{FS} 只把空格、制表符、换行当分隔符（不再错误吞掉 \code{\textbackslash r/\textbackslash v/\textbackslash f}）；行尾只去掉一个 \code{\textbackslash r}，双 CR 的行仍保留一个 CR，与 GNU 对 CRLF 的处理一致；数值 \code{print} 对整数用十进制完整输出（\code{1250025000} 不再变成 \code{1.25002e+09}），\code{-0} 输出 \code{0}。
+
+验证方面，新增 \code{grep -a/-I} 差分 33 条（NUL 文本、\code{-o/-c/-v/-w/-n/-A/-B/-C/-m/-q/-l/-L}、选项优先级、标准输入、7 万字节长行、空文件）全部与 GNU 逐字节一致；\code{awk} 差分 19 条（多文件 NR/FNR/FILENAME、CRLF/双 CR、空文件/空行、无末尾换行、长行、\code{exit} 退出码、缺失文件、BEGIN 提前退出）全部一致；无限管道上的 \code{yes | grep -I -m1 hello}、\code{yes | grep -a -m1 hello}、\code{yes line | awk 'NR==2{print; exit}'} 与 \code{yes 123 | awk '\{print \$1+1; exit\}'} 均在 5 秒内正常退出并给出预期输出。\code{WS\_MEMCHECK=1/2/3} 三档下 20 条 grep/awk/sed 命令共 60 组运行全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, 0 bad, 0 cyclic}；第十轮 45/45、第十一轮 29/29、第十二轮 sed 31/31 与 7/7、tail 42/42、第五至八轮差分保持基线、59 条自测、四组命令回归（76 + 124 + 104 + 262）与 \code{scripts/verify.ps1} 全部通过。\code{sort} 仍按设计整读全部输入，路线图中的“其余流式路径”一项已移除，\code{man} 的 \code{grep}/\code{awk} 页与相关章节已同步更新。
+
+\subsubsection{第十四轮补齐 sudoers 组条目与域账户规范化匹配}
+
+这一轮把路线图里的“多用户与域账户”缺口补实：\code{sudoers.txt} 原有“一行一个用户名或账户 SID”的账户白名单继续兼容，同时新增以 \code{\%} 开头的组条目。账户条目除匹配用户输入名外，还会用令牌 SID 反查规范账户名与域，接受 \code{DOMAIN\textbackslash user} 与 \code{user@domain} 两种写法并保持大小写不敏感；SID 条目继续按账户 SID 精确匹配。
+
+组条目支持 \code{\%组名}、\code{\%DOMAIN\textbackslash 组名} 与 \code{\%S-1-...}：名称经 \code{LookupAccountNameW} 解析为组 SID（本机组、内建组、域组都走同一条路径），字符串 SID 直接转换；随后遍历 \code{LogonUserW} 返回令牌的 \code{TokenGroups}，只认 \code{SE\_GROUP\_ENABLED} 且不是 \code{SE\_GROUP\_USE\_FOR\_DENY\_ONLY} 的组，禁用组与仅拒绝组不会放行。域用户的组由 Windows 在登录时展开进令牌，守护进程不自行访问目录服务；若组名无法解析或不出现在令牌中则按不匹配处理。\code{\%} 前缀把组条目与同名普通账户严格分开，注释行、空行、行首行尾空白与 CRLF 行尾的处理保持原样。
+
+测试方面，\code{winshelld --selftest} 新增第六项 \code{group allow}：从当前进程令牌里取一个已启用组，分别以 \code{\%S-1-...} 和可反查回同一 SID 的 \code{\%DOMAIN\textbackslash 组名} 写入临时 \code{sudoers.txt}，验证账户条目、忽略注释掉的组条目、不存在的组 SID 与 \code{\%} 条目不冒充普通账户，6/6 通过。本机不是域环境，因此没有做真实域控上的域组回归；手册把这一点明确标成未做域实机验收。路线图中的“多用户与域账户”一项已移除。
+
+\subsubsection{第十五轮补齐可编程补全的 -G 与引号选项}
+
+这一轮把可编程补全剩余的三个缺口补实：\code{compgen}/\code{complete} 的 \code{-G 模式} 用 \code{ws\_glob} 展开候选，展开结果不按当前词前缀过滤（与 Bash 一致），无匹配时 \code{compgen} 返回 1；\code{compgen} 同时给出 \code{-G} 时不再默认附加命令候选。\code{-o fullquote} 在未加引号时对除字母、数字、\code{/}、\code{.}、\code{\_}、\code{-} 和 UTF-8 高位字节以外的字符统一加反斜杠，默认转义仍保持原有轻量规则；\code{-o noquote} 不转义，两者同时给出时 \code{noquote} 优先；显式引号内始终按原本的引号规则转义。\code{-o filenames} 此前只解析未生效，现在会检查候选在文件系统中是否为真实目录，目录补尾随 \code{/} 且唯一目录候选不追加空格。\code{complete -p} 新增 \code{-G '模式'} 打印（位于 \code{-W} 之前），\code{-o} 选项按 \code{bashdefault default dirnames filenames fullquote noquote nosort nospace plusdirs} 的固定顺序打印。
+
+验证方面，新增 9 条与 Git Bash 的差分用例全部一致：\code{compgen -G} 的文件、字符类、无匹配、\code{*} 含目录，\code{complete -G} 与 \code{-W/-P/-S/-X/-F} 的组合打印，以及 \code{fullquote}/\code{noquote}/\code{nospace} 与全部九个 \code{-o} 选项的打印顺序。交互驱动新增 13 条断言（总计 85 条）全部通过，覆盖 \code{-G} 命中与无匹配、\code{fullquote}/\code{noquote} 在多候选与唯一候选及反斜杠续补中的结果、补全函数内 \code{compopt -o fullquote/noquote} 动态生效，以及 \code{filenames} 对真实目录补 \code{/} 且不追加空格。驱动在 \code{WS\_MEMCHECK=1/2/3} 三档下均为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, 2529 new, 2529 freed, 0 bad, 0 cyclic}。\code{man} 的 \code{compgen}/\code{complete}/\code{compopt} 页与使用说明已同步，不再把 \code{-G} 与 \code{fullquote}/\code{noquote} 列为不支持。
+
+\subsubsection{第十六轮补齐命令路径缓存 hash 与批处理启动}
+
+这一轮把此前明确列为“永远空表”的 \code{hash} 内建补成真实实现：shell 结构新增由 ARC 托管的 \code{hash_entry} 链表（\code{ARC\_T\_HASH}）与 \code{PATH} 快照，外部命令解析命中缓存时直接返回已记录的路径，执行成功后累计命中次数；名称含路径分隔符时绕过缓存。赋值修改 \code{PATH} 后，下一次查询或执行会发现快照不一致并整表清空。\code{hash} 无参数按“命中次数<TAB>路径”打印，空表输出 \code{hash: hash table empty}；\code{-l} 输出可重放的 \code{builtin hash -p '路径' 名称}（含空格路径使用单引号并正确转义），\code{-t} 查询单个或多个名称，\code{-d} 删除条目，\code{-p 路径 名称...} 直接绑定并把命中计数置零，\code{-r} 清空并可附带名称重新沿 \code{PATH} 查找；缺失名称状态 1、选项/参数错误状态 2，与 Git Bash 探测结果一致。\code{type} 对已缓存命令显示 \code{名称 is hashed (路径)}，\code{type -P}、\code{which}、\code{whereis} 保持直接搜索 \code{PATH}；子 shell 克隆会复制缓存链与快照，shell 销毁与克隆释放均经过 ARC 扫描边。
+
+测试中顺带修复了一处影响批处理命令的既有缺陷：\code{.cmd}/\code{.bat} 原先以相对名 \code{"cmd.exe"} 作为 \code{CreateProcessW} 的应用程序名，在受限环境中会因找不到解释器而误报 \code{command not found}；现在优先取 \code{ComSpec} 的绝对路径（缺失时回退 \code{cmd.exe}），\code{.cmd} 可正常执行并纳入 \code{hash} 缓存。\code{PATH} 返回的路径也统一把正斜杠规范为反斜杠，避免 \code{cmd.exe} 等程序把混合斜杠的 \code{argv[0]} 判为语法错误。
+
+验证方面，使用两个目录中的同名 \code{foo.cmd} 验证首次执行命中 1 次、再次执行递增到 2、\code{hash -p} 改绑到第二目录并从 0 重新计数、\code{PATH} 改动后表清空并切回新目录条目、\code{hash -t} 单/多名、\code{hash -l} 引用重放、\code{-d/-r/-p} 与非法选项的退出状态、\code{type}/\code{type -P}/\code{command -v}/\code{which} 的差异以及子 shell 继承；还验证了 \code{cmd /c ver} 通过 \code{hash} 缓存正常执行。该工作负载在 \code{WS\_MEMCHECK=1/2/3} 三档以及 \code{WS\_ARC=1} 下均为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, 0 bad, 0 cyclic}；\code{man} 的 \code{hash} 页、取舍说明与根目录 README 已同步，\code{man --verify} 覆盖仍为 150 条。
+
+\subsubsection{第十七轮将 nice/renice 改为真实优先级调整并清理陈旧计数}
+
+这一轮把调度优先级里的“无操作”实现补实。\code{nice} 不再只接受 \code{-n} 后原样执行命令：它把 Unix 的 \code{-20..19} 映射到 Windows 的 HIGH/ABOVE\_NORMAL/NORMAL/BELOW\_NORMAL/IDLE 五档优先级类，无参数时打印当前进程档位对应的 nice 值（\code{NORMAL} 为 0），给出命令时默认增量 10，计算并截断目标值后调用 \code{SetPriorityClass} 临时调整当前进程优先级类，命令返回（无论成功或失败）后恢复原值。只写 \code{-n} 增量而不给命令、增量非法或非法选项按 GNU 返回 125；旧式 \code{-10} 简写现在会真正参与计算而不是被静默忽略。
+
+\code{renice} 在保留 \code{-n 优先级 PID...} 与直接写数字两种用法的同时，改为先通过 \code{GetPriorityClass} 读取旧优先级类再设置新值，输出“旧优先级 → 新优先级”的映射数值；缺优先级、缺 PID、优先级不是整数时打印用法并返回 1，不再静默当成 0 或空操作。
+
+测试中发现 Windows 的一处继承细节：子进程会自动继承 NORMAL/BELOW\_NORMAL/IDLE 优先级类，但父进程处于 ABOVE\_NORMAL/HIGH/REALTIME 时，\code{CreateProcessW} 产生的子进程会回到 NORMAL。因此 \code{spawn\_external} 在父进程处于高优先级档位时以 \code{CREATE\_SUSPENDED} 创建子进程，显式把父进程优先级类赋给子进程后再 \code{ResumeThread}，其余档位仍直接启动；这既让 \code{nice -n -5} 对子进程生效，也修正了从高优先级启动的 shell 调用外部命令时优先级丢失的问题。
+
+验证方面，用直接读取 \code{GetPriorityClass} 的 C 探针确认：默认 \code{nice prio.exe} 与 \code{-n 5} 得到 BELOW\_NORMAL，\code{-n -5} 得到 ABOVE\_NORMAL，\code{-n -15} 得到 HIGH，\code{-n 19}/\code{-n 100} 得到 IDLE，\code{nice -10} 得到 BELOW\_NORMAL，命令结束后 \code{nice} 回到 0；嵌套 \code{nice -n 10 nice -n 5} 在两层分别得到 IDLE 与恢复后的 BELOW\_NORMAL，\code{nice -n 10 false} 保留退出码 1。另用真实运行中的探针进程验证 \code{renice -n 10}、\code{-n -5}、\code{-n 0} 会把其优先级类依次改为 BelowNormal、AboveNormal、Normal 并正确报告旧值，而当前 shell 的优先级保持 0。该工作负载在 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下均为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, 0 bad, 0 cyclic}，\code{verify.ps1 -NoBuild} 退出 0。说明书中 \code{frontmatter}、\code{03-architecture}、\code{C-files}、\code{05-usage} 仍残留的“39 个内建/144 条手册”也一并改为 45 与 150。
+
+\subsubsection{第十八轮修复 sort 多键、fmt 断行与 awk 语法错误挂起}
+
+这一轮通过对照 Git Bash/GNU 工具的差分测试修掉三处真实缺陷。\code{sort} 原先把所有 \code{-k} 的起止字段写入同一组全局变量，第二个 \code{-k} 会覆盖第一个，\code{sort -t, -k2,2 -k3,3n} 实际只按第三列排序；现在每个键独立保存字段区间与键修饰符，按出现顺序组成主键、次键……，每条记录按实际键数动态分配键/数值数组并在所有退出路径释放。键选项也按 GNU 语义处理：键上出现任意修饰符（\code{n/r/f/M/V/h/b/g}）时该键完全覆盖全局排序选项，没有修饰符的键才继承全局选项；\code{-u} 与 GNU 一样跳过 last-resort 比较并对相等键保持输入顺序。\code{fmt} 的断行代价模型改为与 GNU coreutils 8.32 对齐：默认目标宽度取 \code{width*187/200}（只给 \code{-g} 时宽度取 \code{goal+10}），行宽严格小于上限（超长单词独占一行），最后一行不计长度代价，并计入相邻行差、每行基础代价、行宽偏差、句中断行与孤寡行代价，保留词间空格、句尾双空格与缩进，普通模式缩进不同的行另起段落；\code{-s} 也使用同一套最优断行算法。\code{awk} 的表达式解析器遇到无法识别的字符（如反斜杠）原先不前进也不报错，会原地死循环并挂起；现在标记语法错误、至少前进一字节并终止解析，\code{print}/\code{printf} 先完成全部参数求值再输出，最终以状态 2 报 \code{awk: syntax error in program}，不再输出半截结果或挂起。
+
+验证方面，\code{sort} 的 27 组选项与 GNU \code{sort} 逐字节比较全部一致，覆盖多 \code{-k}、键级 \code{n/r/b/f} 覆盖全局、全局 \code{-r/-n/-rn/-u/-s}、\code{-t}、\code{-M/-V/-h} 与 \code{-c}；\code{fmt} 的 35 组宽度/缩进/多空格/\code{-s}/\code{-g} 用例与 GNU \code{fmt} 逐字节一致；\code{awk} 在含尾随反斜杠的坏脚本上立即返回 2 且无输出，正常脚本（含空字段）保持原输出。以上命令在 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下均为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, 0 bad, 0 cyclic}，并重新跑通全部回归与 \code{verify.ps1 -NoBuild}。
+
+\subsubsection{第十九轮修复文本列处理与制表位命令的 GNU 偏差}
+
+这一轮继续用 130 条对照 Git Bash/GNU 工具的差分用例扫文本列处理命令，修掉六处真实偏差。\code{comm} 原先只认 \code{-123} 短选项，现补齐 \code{--output-delimiter=串} 与分写参数形式：仍显示的每个前置列输出一次该分隔串，而不再写死制表符，\code{-12}/\code{-13} 等组合下前缀数量与 GNU 一致。\code{expand}/\code{unexpand} 原先只接受单个周期值，且 \code{expand}/\code{unexpand} 都只读第一个文件操作数：现在解析单个周期或逗号分隔的显式制表位列表（\code{-t 4,8} 与 \code{--tabs=4,8}），\code{expand} 超过最后一个显式制表位后每个制表符补一个空格；\code{unexpand} 把行首（或 \code{-a} 时任意位置）的空白段连同原有制表符按起止列号整体规范成制表符加剩余空格（例如四个空格加一个制表符在 8 列默认制表位下合成一个制表符）；两者都支持多个输入文件按连续流处理，并接受 \code{--all} 与 \code{--first-only} 的长选项。\code{wc} 原先对单个普通文件不按文件大小补前导空格、对重定向的普通文件标准输入又误判成管道，现改为按所有常规输入文件大小之和取位数定宽，\code{-} 或标准输入为可定位普通文件时计入其大小，管道或控制台无已知大小时退回 7 列；只输出一列时不补空格，\code{-L} 作为额外列参与多列定宽。\code{column -t} 原先会输出空行、缺列的行也不补齐，现与 GNU 一样忽略空输入行、把缺列行按空字段补齐到整张表的列数，并且最后一列不做尾随空格补齐。\code{join} 原先默认强制校验输入有序并在遇到逆序时中止，而 GNU 默认不校验（只有 \code{--check-order} 才检查并返回 1，\code{--nocheck-order} 显式关闭），现改为默认不校验、补齐 \code{--check-order}/\code{--nocheck-order} 的开关语义。
+
+验证方面，130 组用例覆盖上述六条命令及其边界（多制表位列表、空白段混合制表符、单个/多个/标准输入文件、空文件与 \code{-L} 组合、空行与缺列、忽略大小写与 \code{-o} 列表、\code{--check-order} 等）全部与 GNU 8.32 工具逐字节一致（\code{rev} 因 Git Bash 未安装不列入对照）；17 个命令工作负载在 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下共 68 组检查均为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, 0 bad, 0 cyclic}，并重新跑通全部回归与 \code{verify.ps1 -NoBuild}。
+
+\subsubsection{第二十轮补齐 awk 的 getline、输出重定向与自定义函数}
+
+这一轮把路线图和手册中长期标为“未实现”的 awk 功能补实。\code{getline} 支持从主输入读取（含 \code{getline var} 与 BEGIN 中提前消费第一条记录）、\code{getline < 文件}、\code{getline var < 文件} 以及 \code{cmd | getline [var]}；主输入读取会跨文件继续并按成功记录递增 NR/FNR，文件重定向读取不改变 NR/FNR，返回值按 GNU awk 约定为成功 1、EOF 0、出错 $-1$，文件打不开时把错误文本写入 \code{ERRNO}。主输入改为惰性流式管理器，文件与管道输入流按名称缓存并可由 \code{close()} 关闭重开，退出时统一关闭句柄、回收管道子进程并释放流表。
+
+\code{print}/\code{printf} 的输出重定向在顶层识别 \code{>}、\code{>>} 与单个 \code{|}，括号内或字符串内的符号不误判（因此 \code{print (a > b)} 仍是比较）；目标文件按名字复用、首次 \code{>} 截断、\code{>>} 追加，关闭后重新 \code{>} 会再次截断；管道子命令由当前 \code{winshell -c} 执行，所以可直接调用内建命令与 applet，结束或 \code{close()} 时关闭写端并等待子进程。打开目标失败与 GNU 一样作为致命错误立即以状态 2 终止，不再继续执行后续语句或 END。
+
+自定义函数支持 \code{function} 与 \code{func} 关键字、多行定义、\code{return [表达式]}、递归（设 200 层保护）与数组按名传递；形参表里超出实参的项成为局部变量，标量与局部数组都在调用时保存旧绑定、返回时恢复，因此递归中的局部数组互不串扰。实参表达式必须在移走形参变量之前求值，否则 \code{fact(n-1)} 里的 \code{n} 会被提前清空；这一顺序已由递归用例锁住。顺带修正了两处被新用例暴露的既有细节：顶层花括号块结束后没有分号时也能正确切分下一条语句（\code{while(...){...} return x}），以及未赋值变量与不存在的数组元素现在返回未初始化值（作字符串为空、作数字为 0），而不是打印数字 0。
+
+验证方面，57 条 GNU awk 5.4.1 差分用例全部逐字节一致（退出码、标准输出以及重定向文件内容都比对），覆盖主输入/文件/管道 \code{getline} 的返回值与 NR/FNR/NF 变化、缺失文件与 \code{ERRNO}、\code{>}/\code{>>}/\code{|} 重定向与 \code{close}、重定向失败致命路径、递归/局部标量与数组/数组参数/嵌套调用/\code{return}/\code{next}/\code{exit}、多行函数与正则花括号等回归；17 个 awk 工作负载在 \code{WS\_MEMCHECK=1/2/3} 三档与 \code{WS\_ARC=1} 下共 68 组检查全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, 0 bad, 0 cyclic}。仍不支持的边界（\code{-f} 程序文件、完整 ARGV/ARGC/ENVIRON、多字符 RS、多维数组、\code{nextfile}、\code{system()}、\code{|} 与 \code{\&} 协进程）已在 \code{man awk} 与取舍章节如实列出。
+
+\subsubsection{第二十一轮补齐 awk 的 -f/ARGV/ENVIRON/system()/nextfile 与 RS}
+
+这一轮继续收尾 awk 手册里列为“仍不支持”的常用接口。命令行解析现在支持多次 \code{-f 程序文件}（\code{-f -} 从标准输入读程序）、多次 \code{-e '程序'}、\code{--}、\code{-v} 与 \code{-F} 的附着或分离写法；\code{-v}、\code{-F} 与命令行 \code{var=value} 赋值操作数统一按 gawk 规则解码反斜杠转义（\code{\textbackslash t}、\code{\textbackslash n}、八进制、\code{\textbackslash xhh} 等）。缺失程序文件以状态 2 退出，非法 \code{-v} 参数以状态 1 退出，并释放已读入的程序文本与参数表。
+
+主输入改为每轮动态读取 \code{ARGV[1..ARGC-1]}：\code{ARGV[0]} 为 \code{awk}，其余操作数保持命令行原样（含 \code{var=value} 赋值）；遇到赋值操作数时在打开下一个文件之前应用，遇到空串或已删除的条目就跳过，脚本在 BEGIN 或规则动作里修改、追加、删除 \code{ARGV} 或 \code{ARGC} 都会即时生效；没有任何实际文件时退回标准输入一次。\code{ENVIRON} 装载进程环境，Windows 下环境名不区分大小写，统一存为大写键名（\code{ENVIRON["PATH"]} 可直接用）。\code{system(cmd)} 先刷新自身输出缓冲，再通过当前 \code{winshell -c} 同步执行命令并返回退出码；\code{nextfile} 放弃当前文件剩余记录并切到下一个文件（对标准输入则结束输入），可在函数内使用并由 \code{next}/嵌套循环正确传播。
+
+\code{RS} 从固定换行扩展为三种模式：默认换行、单字符分隔（不剥离记录中的 \code{\textbackslash r}，支持 \code{getline < file} 与主输入）、\code{RS=""} 段落模式（忽略开头空行，一个或多个空行分隔记录，记录内保留换行；段落模式下换行在默认 \code{FS} 与单字符 \code{FS} 之外也作为字段分隔符，与 gawk 一致）。多字符/正则 \code{RS} 仍明确报错退出 2，不静默按换行处理。顺带对齐了 GNU awk 的一处数组语义：读取不存在的数组元素会创建空元素（之后 \code{in} 为真、\code{length} 计数增加），且新元素是未初始化值——打印为空串、算术按 0；未闭合的 \code{BEGIN\{} 一类语法错误现在可靠地以状态 2 结束并走统一清理路径，不再被当作空动作块静默执行。
+
+验证方面，旧 57 条差分用例全部保持通过，新增 34 条覆盖 \code{-f/-e/-v/-F}、转义、错误退出码、\code{ARGV/ARGC} 修改、赋值操作数、\code{ENVIRON}、\code{system()}、\code{nextfile}、单字符与段落 \code{RS} 以及标准输入回退，合计 91 条 GNU awk 5.4.1 差分全部逐字节一致；34 个 awk 工作负载在三档 \code{WS\_MEMCHECK} 与 \code{WS\_ARC=1} 下共 136 组检查全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, 0 bad, 0 cyclic}，包含缺少 \code{-f} 文件、非法 \code{-v}、语法错误与多字符 \code{RS} 等错误路径；\code{scripts/verify.ps1} 与 \code{winshelld --selftest} 6/6 全部通过。仍保留的边界是多字符/正则 \code{RS}、多维数组、\code{|} 与 \code{\&} 协进程以及 \code{sprintf()/match()/rand()} 等函数，已在手册中如实标明。
+
+\subsubsection{第二十二轮补齐作业控制的真实挂起}
+
+这一轮补上了路线图中长期列为未实现的“作业控制的真实挂起”。每个后台作业在创建时都会建立自己的 Windows 作业对象（Job Object），作业结构用受管句柄（\code{ws\_handle}）持有它，并用一把 SRW 锁保护挂起状态与管道分段线程表。后台工作线程执行 \code{CreateProcessW} 时，若当前线程属于某个后台作业，就先以 \code{CREATE\_SUSPENDED} 创建子进程、调用 \code{AssignProcessToJobObject} 把它加入该作业对象，再恢复运行；因此外部命令自己再派生的子进程也会默认继承这个作业对象。管道的每个分段线程在后台作业里以挂起方式创建，登记一个独立复制的线程句柄后才恢复（若作业此时已暂停则保持停泊），既不会漏挂也不会凭空多减一次挂起计数。
+
+\code{kill -STOP}/\code{-TSTP}（\code{-19}/\code{-20}、\code{-s STOP}/\code{-s TSTP}、\code{-n 19}）现在做真实的内核级挂起：先对作业对象使用 \code{JobObjectFreezeInformation}（类 18，冻结整棵子进程树），再逐个 \code{SuspendThread} 工作线程和所有管道分段线程；\code{kill -CONT}/\code{-s CONT}/\code{-n 18} 则反向解冻作业对象并恢复所有线程。\code{jobs} 会显示 \code{Running}、\code{Stopped} 或 \code{Done}，\code{fg} 在等待前先恢复暂停的作业并返回其真实退出状态，\code{bg} 恢复暂停的作业并输出 \code{[n]+ 命令 \&}，对已在运行的作业报 \code{already in background} 并返回 0。\code{fg}/\code{bg}/\code{kill}/\code{wait} 支持 \code{\%n}、\code{\%+}、\code{\%\%} 与 \code{\%-} 作业规格；\code{kill} 默认先按本 shell 的线程 id 查找后台作业，避免 \code{\$!} 的线程 id 与外部进程 PID 撞号。
+
+终止路径也一并收紧：对后台作业发送终止类信号时，先置协作取消标志并对工作线程及所有分段线程调用 \code{CancelSynchronousIo}，再用 \code{TerminateJobObject} 结束外部子进程树，使等待子进程的 \code{spawn\_external} 和阻塞在管道上的 applet 能正常退出并完成 ARC 清理；等 2 秒仍不退出时才退回 \code{TerminateThread}。此前 \code{kill -KILL} 直接杀管道作业的工作线程会让分段线程继续引用已销毁的栈上上下文并泄漏整张对象图，现在这类负载也能干净释放。shell 退出时会把暂停中的作业恢复并终止其作业对象中的子进程；被取消的 \code{cat} 在取消标志置位后不再打印因 \code{CancelSynchronousIo} 产生的 \code{Input/output error} 噪声。
+
+验证方面，新增 17 条作业控制功能用例全部通过，覆盖 STOP/CONT 后 \code{jobs} 的 \code{Stopped}/\code{Running} 切换、\code{fg} 恢复暂停的外部进程并返回退出码 7、\code{fg} 对普通作业返回状态 7、\code{bg} 恢复并打印、\code{\%-} 与 \code{\%+} 双作业选择、\code{kill -0} 探测、\code{kill -TERM} 唤醒并终止暂停作业、作业结束后的 \code{Done} 报告与移除、\code{wait} 无参数回收、错误路径与 \code{kill -l}，以及 shell 退出时清理运行中/暂停中的作业。真实挂起用一个每 50 毫秒向文件追加一字节的探针进程验证：直接子进程、管道（工作线程加分段线程再加外部进程）与嵌套进程树（父进程再派生子进程）在 \code{kill -STOP} 后 1.2 秒内文件字节数完全不变，\code{-CONT} 后恢复增长，\code{-KILL} 后无残留进程。12 个作业工作负载（含暂停/恢复/管道强杀/嵌套树/退出清理）在三档 \code{WS\_MEMCHECK} 与 \code{WS\_ARC=1} 下共 48 组检查全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, 0 bad, 0 cyclic}；旧 57 条与 34 条 GNU awk 差分（合计 91 条）以及 136 组 awk 内存/ARC 回归全部保持通过，\code{scripts/verify.ps1 -NoBuild} 与 \code{winshelld --selftest} 6/6 通过。
+
+\subsubsection{第二十三轮补齐进程替换}
+
+这一轮补上了最后一项已列出的路线图功能：\code{<(...)} 与 \code{>(...)} 进程替换。Windows 没有 \code{/dev/fd/N}，实现为每个进程替换一个单实例命名管道（\code{\textbackslash\textbackslash.\textbackslash pipe\textbackslash winshell-ps-<pid>-<序号>}）：\code{<(list)} 使用 \code{PIPE\_ACCESS\_OUTBOUND}（内层命令写、消费方只读），\code{>(list)} 使用 \code{PIPE\_ACCESS\_INBOUND}（内层命令读、消费方只写），\code{fs\_open\_read}/\code{fs\_open\_write\_flags}/\code{fs\_open\_rdwr} 识别设备路径并以 \code{OPEN\_EXISTING} 连接，写路径不走 \code{CREATE\_ALWAYS} 或 umask。词法器复用命令替换的括号配对扫描，把未引用的 \code{<(...)}/\code{>(...)} 存成独立段；展开阶段创建管道、克隆当前 shell 快照并启动等待线程，把设备路径拼入当前词；函数源码反渲染也支持这两种段。
+
+生命周期按 bash 语义分层：展开时只创建管道与等待线程，不执行内层命令，因此 \code{echo <(sleep 10)} 打印路径后立即返回；消费者真正打开路径后，工作线程才以克隆的 shell 执行内层命令，\code{cd} 不会泄漏到父 shell。\code{cmd\_run\_simple} 与 \code{exec\_compound} 在开始记录作用域标记，结束时先关闭重定向句柄，再调用 \code{procsub\_cleanup\_to} 回收本作用域创建的节点：从未被打开的节点置取消标志、用临时客户端唤醒并等待线程退出（不启动内层命令）；已打开的节点等内层命令结束，超过 5 秒才置取消标志并终止每节点 Job Object 中的外部进程树。内层外部进程通过线程局部 ambient Job Object 加入该节点的作业对象，不受后台作业标记影响。\code{exec 3> >(cat > f)}、\code{exec > >(tee ...)} 这类永久重定向保留到 shell 退出，\code{shell\_free} 先关闭 \code{extra\_fds} 再统一回收所有进程替换。
+
+实现过程中修掉了三处 Windows 命名管道特有的坑。其一，\code{grep} 在打开文件前会调用 \code{GetFileAttributesW}/\code{ws\_is\_dir} 判断目录，而属性查询会打开命名管道设备并消耗唯一的监听实例，随后 \code{fs\_open\_read} 失败报 \code{Input/output error}；现在 \code{grep\_path} 对命名管道路径跳过属性查询与目录判断，直接打开。其二，不能在监听状态下用 \code{GetNamedPipeClientProcessId} 判断有无客户端——该调用在无客户端时会阻塞到有连接为止；改为由 \code{fs\_open\_*} 成功连接后设置 \code{PS\_CLIENT\_OPENED}，工作线程 \code{ConnectNamedPipe} 返回后设置 \code{PS\_CONNECTED}，清理时只读这两个持久标记，并循环用临时客户端唤醒尚未进入 \code{ConnectNamedPipe} 的工作线程。其三，客户端在服务端调用 \code{ConnectNamedPipe} 前写入并关闭时返回 \code{ERROR\_NO\_DATA} 而不是 \code{ERROR\_PIPE\_CONNECTED}，管道缓冲数据仍可读出，工作线程同时接受三种成功/连接状态；读路径把 \code{ERROR\_BROKEN\_PIPE}/\code{ERROR\_NO\_DATA}/\code{ERROR\_PIPE\_NOT\_CONNECTED} 统一视为 EOF。ARC 方面新增 \code{ARC\_T\_PROCSUB}，节点持有克隆 shell、取消标志、路径与命令文本等强引用，工作线程持节点强引用，\code{procsub\_scan} 报告 \code{next}/\code{child}/\code{cancel}/\code{path}/\code{cmdtext} 出边。
+
+验证方面，新建 51 条进程替换功能用例全部通过，覆盖输入/输出替换、两路 \code{tee}、\code{exec 3> >(cat > f)}、\code{while read ... < <(...)}、\code{for}/\code{case}/\code{if}/\code{函数参数}/\code{\$(...)} 嵌套、后台作业 \code{\& wait}、内层 \code{cd} 不泄漏、引号内字面量与转义、空命令块与未闭合语法错误、只打印不打开快速取消、两路未打开不阻塞、大流量 \code{seq 1 30000 | tee >(wc -l > f) | tail -1}，以及 \code{cat}/\code{grep}/\code{head}/\code{tail}/\code{sed}/\code{awk}/\code{sort}/\code{cmp}/\code{diff}/\code{cut}/\code{tr}/\code{uniq} 消费方。16 个进程替换工作负载在 \code{WS\_MEMCHECK=2} 与 \code{WS\_ARC=1} 下全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees, mode 2} 与 \code{arc: 0 live, N new, N freed, 0 bad, 0 cyclic}，未打开的取消路径与语法错误路径也已覆盖；\code{scripts/verify.ps1 -NoBuild}（含 \code{man --verify} 150 条与 \code{winshelld --selftest} 6/6）通过。已知边界：\code{cmd /c type <(echo hi)} 这类先探测文件属性的外部消费者会报 \code{All pipe instances are busy.}，\code{cmd /c echo hello} 作为生产者可被 \code{cat <(...)} 正常读取；手册与权衡章节已如实写入。
+
+\subsubsection{第二十四轮补齐 awk 常用函数、格式化与多维下标}
+
+这一轮把 awk 手册“仍不支持”列表里的标准函数补齐：新增 \code{sprintf(fmt, ...)}、\code{match(s, re[, arr])}、\code{rand()}、\code{srand([seed])} 与 \code{atan2(y, x)}。\code{printf} 与 \code{sprintf} 共用同一套格式化器：先把参数求值到数组再按格式串输出，动态分配结果缓冲（不再受旧的 512 字节栈缓冲截断），支持标志、宽度、精度与 \code{*} 动态宽度/精度，按 C23 类型安全地传入 \code{long long}/\code{double}/字符串，未知转换说明符按字面输出；\code{srand()} 记录并返回上一个种子（支持负数种子），随机序列采用固定 64 位 LCG，保证同种子跨平台可复现，具体数值按 POSIX 许可与 gawk 不同，但范围与 \code{srand} 返回值语义一致。
+
+\code{match()} 使用内置正则引擎返回 1 起匹配位置并同步设置 \code{RSTART}/\code{RLENGTH}（未匹配为 \code{0/-1}），支持字符串或 \code{/regex/} 模式；提供第三参数数组时会先清空该数组，填入 \code{arr[0]}、捕获组 \code{arr[i]} 以及 gawk 5.x 的 \code{arr[i,"start"]}/\code{arr[i,"length"]}，未参与匹配的可选捕获组不生成键，数组参数在自定义函数中按别名传递也正常。为支撑上述二维键并补上长期缺失的经典多维下标，本轮按 awk 约定实现 \code{a[i,j]}、\code{(i,j) in a}、\code{delete a[i,j]} 与 \code{a[i,j]=v}：多个下标求值后用当前 \code{SUBSEP}（默认为八进制 034 控制字符）拼接键，\code{SUBSEP} 可在脚本中改写；读取不存在的元素仍保持“创建未初始化元素”的既有 gawk 行为。此外，字符串转数值改用与 awk 一致的十进制扫描（可带空白、符号、小数和指数），不再让 C99 \code{strtod} 把字符串 \code{"0x10"} 解释成 16 或接受 \code{inf}/\code{nan}；\code{sprintf} 尾部逗号等缺失表达式现在报语法错误并以状态 2 退出。当时仍未实现的是多字符/正则 \code{RS}、真正的嵌套数组 \code{a[i][j]} 与 \code{|}/\code{\&} 协进程，已在新版 \code{man} 与权衡章节如实保留（其中多字符/正则 \code{RS} 已在第二十五轮补齐）。
+
+验证方面，新建 29 条函数/格式化差分用例与 1 条“规则读取文件 + \code{match} 数组 + \code{sprintf}”集成用例，共 30 条对 GNU awk 5.4.1 逐字节一致（涵盖全部格式标志、\code{*} 动态宽度与负宽度、600 列宽输出、超长字符串、未知说明符、十六进制字符串不误转数字、负数 \code{srand} 返回值、\code{match} 命中/未命中/锚点/分组/可选组、第三参数数组清空与函数数组别名、二维/三维下标读写删与 \code{SUBSEP} 改写、\code{RSTART}/\code{RLENGTH} 循环切分）；11 个 awk 工作负载（格式化循环、宽输出、动态宽度、\code{match} 循环、\code{match} 数组、未命中清空、随机数、\code{atan2}、多维数组、语法错误、输入集成）在三档 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下共 33 组检查全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, N new, N freed, 0 bad, 0 cyclic}；\code{scripts/verify.ps1 -NoBuild}（含 \code{man --verify} 与 \code{winshelld --selftest}）通过。\code{man} 的 awk 页、README、本手册与权衡章节已同步。
+
+\subsubsection{第二十五轮补齐 awk 多字符/正则 RS 与 RT}
+
+这一轮把 awk 手册剩下的输入语义缺口补上：\code{RS} 不再只支持默认换行、单字符与段落模式，长度为 2 以上的 \code{RS} 按 POSIX ERE 正则表达式解释，作为记录分隔符；\code{RS="--"} 这类多字符字面量按完整字符串匹配。\code{awk} 的输入层从共用 \code{text\_reader} 改为自有的 \code{awk\_reader} 缓冲：保留尚未消费的字节，因而正则匹配可以跨 64 KiB 读块继续，动态改写 \code{RS} 后也能接着处理同一份输入；主输入、多文件切换、\code{nextfile}、\code{getline < file}、\code{cmd | getline} 与 \code{close()} 重开共用同一实现，关闭流时同步释放缓冲与缓存的编译正则，退出、出错与提前 \code{exit} 路径均不泄漏。
+
+\code{RT} 变量按 gawk 语义在每次成功读取记录后更新：单字符/默认换行为分隔符本身，段落模式为记录末行及后续连续空行的换行串，多字符/正则为实际匹配到的分隔文本；文件末尾没有分隔符的末记录 \code{RT} 为空串，读到 EOF 返回 0 时不覆盖上一次成功匹配的 \code{RT}。为保持流式行为同时正确处理 \code{\textasciicircum\$} 锚点：正则 \code{RS} 匹配恰好吃满当前缓冲且尚未 EOF 时会继续读下一块再判定，避免 \code{[0-9]+}、\code{b\$} 在块边界被截断；\code{\textasciicircum} 只允许匹配输入源真正开头，后续记录用哨兵字节阻止它重新匹配每个缓冲区开头；零长正则匹配被忽略（\code{RS="()"} 不切分，与 gawk 一致；可空模式如 \code{a*} 只按非空匹配切分，避免死循环，也不复刻 gawk 在 \code{a*} 上的怪异丢前缀行为）。非法 \code{RS} 正则按 gawk 以状态 2 终止并报告无效正则。
+
+顺带修复了两处共用正则引擎的底层问题：\code{.} 现在与 GNU awk/sed 一样匹配换行，使多行记录/模式空间中的 \code{sub(/a.b/,...)}、\code{match("a\textbackslash nb", /a.b/)} 与正则 \code{RS} 语义一致；\code{a\{2,1\}} 这类上下界倒置的区间量词现在编译失败（旧实现静默接受）；量词匹配表从“按剩余输入长度一次性分配”改成 256 项栈缓冲按需倍增，修复了在 10 万字节无匹配文本上每个起始位置都申请大数组导致的 $O(n^2)$ 分配与内存检测超时。
+
+验证方面，新建 44 条 GNU awk 5.4.1 差分用例全部逐字节一致（退出码与标准输出），覆盖多字符字面量、边界与连续分隔符、\code{[0-9]+}/区间类/可选/交替/点号/\code{\textasciicircum}/\code{\$}/零长 \code{RS="()"}、单字符元字符按字面、默认换行与 CRLF、段落模式多组空行与字段切分、\code{RT} 初始化与手动赋值、动态切换 \code{RS}、\code{getline < file} 与 \code{close()} 重开、BEGIN 提前读取主输入、\code{cmd | getline}、多文件与文件间赋值、\code{nextfile}、\code{-v RS=...}、标准输入、非法正则退出码 2，以及 \code{65535} 字节前缀 + 跨 64 KiB 块的字面量/\code{[0-9]+}/\code{b\$} 匹配；13 个 awk 工作负载在三档 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下共 39 组检查全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, N new, N freed, 0 bad, 0 cyclic}。上一轮 30 条 GNU awk 差分、33 组内存/ARC 检查，以及第二十三轮 51 条进程替换用例、16 组内存检查全部保持通过；\code{scripts/verify.ps1 -NoBuild}（含 \code{man --verify} 150 条与 \code{winshelld --selftest} 6/6）通过。\code{man} 的 awk 页、README、本手册与权衡/路线图章节已同步。
+
+\subsubsection{第二十六轮补齐变量属性、只读与 nameref 引用}
+
+这一轮把文档里长期只停留在“标志位”和占位的变量属性体系补成真实实现。\code{declare}/\code{typeset}/\code{readonly}/\code{local} 共用同一套参数解析与写入路径，支持 \code{-p/-g/-n/-r/-x}（\code{local} 不接受 \code{-g}，\code{readonly} 只接受 \code{-p} 与名字操作数）：无值声明创建“未设置”条目（\code{\$\{x-默认\}} 取默认），\code{declare -p} 以可重用格式打印单变量与数组，\code{declare -g} 更新被局部遮蔽的全局变量，\code{local} 首次声明时把原值及只读/导出/引用属性压入函数帧快照并在返回时还原。
+
+nameref（\code{declare -n r=目标}）支持引用链最多 32 层、数组下标目标 \code{name[下标]} 与空引用首次赋值设置目标；读取、写入、追加、导出、只读设置与默认 \code{unset} 都跟随引用，\code{unset -n} 只删引用本身而对普通变量无操作，\code{unset -v}/\code{-f} 分别限定变量与函数；自引用/成环在赋值与解析时报错，循环引用在读取时静默为空，\code{vars\_build\_env} 跳过引用条目。\code{[[ -R r ]]}/\code{[ -R r ]} 判断引用，\code{[[ -v name ]]}/\code{[ -v name ]} 判断已设置，\code{\$\{!r\}} 返回引用目标名。
+
+错误和只读语义也按 bash 收口：对只读变量的赋值（直接赋值、\code{read}、\code{printf -v}、\code{for}、算术/\code{let}）报错并返回非零，非交互脚本中的直接赋值错误终止 shell；\code{unset} 只读变量报错并保留变量；\code{cmd\_run\_simple} 的前缀赋值快照按解析后的目标名保存与恢复，使 \code{r=temp env} 后目标值恢复原状；子 shell/命令替换的 \code{shell\_clone} 精确复制只读、导出与引用属性；\code{\$\{name:=val\}} 写入失败时打印错误并置状态 1。Windows 无 POSIX 信号或权限位，这些属性都是 shell 层语义，不改变文件 ACL。
+
+验证方面，新建 65 条对 Git Bash 5.3.15 的差分用例全部通过，覆盖只读赋值/冲突/致命终止/\code{unset}/\code{printf -v}/\code{read}/\code{for}/算术/\code{let}/局部遮蔽、\code{declare} 未设置语义/函数局部/\code{-g}/\code{-p}/数组输出/\code{typeset}、nameref 读写/追加/\code{[[ -R ]]}/间接展开/长度默认值/链/重定向/空引用首次赋值/\code{local -n} 写入调用者/数组与元素引用/\code{unset -n}/\code{unset -v}/前缀赋值快照/算术/\code{read}/\code{printf -v}/循环与非法目标/子 shell 克隆/转义输出/递归局部帧/\code{unset} 函数回退；16 个工作负载在三档 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下共 48 组检查全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, N new, N freed, 0 bad, 0 cyclic}，覆盖声明/删除循环、递归局部帧、只读致命错误、只读各类错误、循环引用读取与致命赋值、数组与元素引用、前缀快照、\code{declare -g}、\code{declare -p}/\code{readonly -p}/\code{export -p}、局部只读、\code{eval} 动态声明、深层引用链、\code{unset -n}、\code{read}/\code{printf -v} 写入与子 shell 克隆。既有第二十五轮 44 条 awk 差分与 39 组内存检查、第二十四轮 30 条与 33 组、第二十三轮 51 条进程替换与 16 组内存检查全部保持通过；\code{scripts/verify.ps1 -NoBuild}（含 \code{man --verify} 与 \code{winshelld --selftest} 6/6）通过。已知边界：\code{declare}/\code{typeset} 暂不支持 \code{-a/-A/-i/-l/-u/-t/-f} 等标志（传入报 \code{invalid option}），\code{export -n} 未实现，\code{declare -p} 数组以分组形式打印而不保留元素级属性，被局部遮蔽的全局 nameref 上用 \code{declare -g name=值} 保守报循环错误，\code{declare} 无参数沿用 \code{set} 列表风格；这些均已写入 \code{man} 的 \code{declare}/\code{typeset}/\code{readonly}/\code{local}/\code{export}/\code{unset}/\code{test} 页。
+
+\subsubsection{第二十七轮补齐整数/大小写属性、declare -f/-F 与 export -n}
+
+这一轮把上一轮列出的变量属性缺口继续补齐。变量新增 \code{integer}/\code{lower}/\code{upper} 三个字段，\code{declare}/\code{typeset}/\code{local} 支持 \code{-i}（整数：声明带值时按算术求值，之后赋值、\code{+=}、\code{read}、\code{printf -v}、\code{for}、前缀赋值与 \code{\$\{n:=...\}} 都走属性归一化，\code{+=} 表示旧值加新表达式，整数表达式语法错误在非交互脚本里终止 shell）、\code{-l}/\code{-u}（ASCII 小写/大写转换，只影响后续写入不转换旧值，同一命令同时给两个标志时按 bash 行为清掉两个属性）以及 \code{+x/+i/+l/+u} 清除属性（\code{+r} 对只读变量报错，清除后保留当前字符串值）。大小写与整数属性在局部帧快照、全局快照、子 shell \code{shell_clone} 和前缀赋值恢复中都完整保存还原；\code{declare -p} 标志按 bash 顺序 \code{i,n,r,x,l/u} 输出。
+
+\code{declare -f [NAME...]} 打印函数定义、\code{declare -F [NAME...]} 只打印函数名（无参数列全部，缺失名字报错并返回 1），\code{typeset} 等价；\code{export -n} 支持取消导出（跟随 nameref 目标、\code{NAME=值} 赋值并保持未导出、空引用与不存在名字静默成功、\code{export -p}/\code{export -n} 列表保留属性标志）；\code{export -n NAME=值} 与 \code{export NAME=值} 都遵守目标变量的整数/大小写属性。数组基名的标量访问统一到变量层：\code{\$a}、\code{\${a:-默认}}、\code{[[ -v a ]]}/\code{[ -v a ]} 取 \code{a[0]}，稀疏数组没有下标 0 时为空/未设置；\code{\${name:=...}} 在写入后返回属性归一化后的实际值。
+
+验证方面，新建 68 条对 Git Bash 5.3.15 的差分用例全部通过，覆盖整数声明/再赋值/\code{+=}/已有原始表达式/多变量顺序求值/空值零/空白表达式、\code{read}/\code{printf -v}/\code{for}/\code{\$\{n:=...\}}/前缀赋值恢复/nameref 目标/局部恢复/遮蔽、只读组合与属性清除、四类算术语法错误终止路径、小写/大写/已有值不变/切换/同时给 \code{-l -u}/\code{+l/+u}/nameref/局部/导出赋值、\code{+i/+l/+u/+x}/只读清除拒绝、\code{export -n} 各类形态与列表、\code{declare -f/-F}/\code{typeset -f/-F} 及缺失名字、数组标量与测试、nameref 数组标量等。16 个工作负载在三档 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下共 48 组检查全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, N new, N freed, 0 bad, 0 cyclic}，覆盖属性循环、递归局部属性、四个算术致命错误路径、整数/大小写写入路径、\code{export -n} 循环、\code{declare -f/-F} 循环、属性清除、nameref 属性、数组标量、子 shell 克隆与 \code{\$\{n:=...\}} 循环。第二十六轮 65 条差分与 48 组内存检查、第二十五轮 44 条 awk 差分与 39 组内存、第二十四轮 30 条与 33 组、第二十三轮 51 条进程替换与 16 组内存检查全部保持通过；\code{scripts/verify.ps1 -NoBuild}（含 \code{man --verify} 与 \code{winshelld --selftest} 6/6）通过。已知边界：\code{declare} 仍不支持 \code{-a/-A/-t} 标志与 \code{+n}，\code{-f/-F} 仅用于列函数且不支持 \code{-fx} 组合，\code{export -f} 函数导出未实现（传入 \code{-f} 报 invalid option 并返回 2），\code{declare -p} 数组按分组打印而不保留元素级属性，被局部遮蔽的全局 nameref 上 \code{declare -g name=值} 保守报循环错误；均已写入 \code{man} 的 \code{declare}/\code{typeset}/\code{local}/\code{export}/\code{read}/\code{test} 页。
+
+\subsubsection{第二十八轮补齐数组算术下标、显式下标复合赋值与 declare +n/-t}
+
+这一轮集中修复数组语义的真实缺陷。参数展开中的数组下标原先不按算术求值，\code{\$\{a[i+1]\}} 与 \code{\$\{a[\$i]\}} 返回空串；现在先展开原始下标再交给算术求值器，并支持负数下标与稀疏数组空位，\code{\$\{a[\$i+1]\}}、\code{\$\{a[\$((...))]\}} 与 \code{\$\{\#a[expr]\}} 都对齐 bash。新增 \code{\$\{!a[@]\}} 与 \code{\$\{!a[*]\}} 返回排序后的下标集合，引号内 \code{"\$\{!a[@]\}"} 每个下标一个字段、\code{"\$\{!a[*]\}"} 按 \code{IFS} 首字符连接，可直接用于 \code{for k in "\$\{!a[@]\}"}。数组元素支持默认赋值 \code{\$\{a[idx]:=v\}} 与 \code{\$\{a[idx]=v\}}，未设置时写入同一下标并返回，\code{\$\{a[@]:=bad\}} 不赋值。
+
+赋值路径支持动态下标：\code{a[\$i]=A}、\code{a[\$i+1]=z}、\code{a[\$((...))]=W}、\code{a["1"]+=Q} 与 nameref 数组元素在不写引号的赋值词里也能识别左值，不再被当成命令名报 command not found。复合数组字面量支持显式下标：\code{a=([2]=two [5]=five)}、\code{a=([1+1]=x)}、\code{a=([\$k]=v [k+1]=w)}、空值 \code{a=([2]=)} 以及与自动下标混合 \code{a=([2]=two x [5]=five y)}、追加 \code{a+=([4]=four z)}；非追加赋值先替换旧数组，显式键按算术求值并拒绝负数/溢出。对已有稀疏数组写标量 \code{a=Q} 或 \code{a+=x} 统一写入 \code{a[0]}，不会创建同名标量覆盖数组；nameref 指向数组时的元素展开、长度与键枚举均按解析后的基名扫描。
+
+属性侧新增 \code{declare -t/+t} trace 属性（\code{declare -p} 标记 \code{t}，随局部帧、全局快照与子 shell 克隆保存还原）和 \code{declare +n}（把 nameref 转回普通变量并保留目标名字符串，空引用保持未设置，只读引用报错）；只读变量按 bash 规则允许清除 \code{export}/\code{trace}，拒绝清除 \code{readonly}/\code{integer}/\code{lower}/\code{upper}。
+
+验证方面，新建 59 条对 Git Bash 5.3.15 的差分用例全部通过，覆盖上述下标算术、键枚举、默认赋值、动态左值、显式下标、混合自动下标、稀疏数组标量写入、nameref 数组与 \code{+n/+t} 全部边界；16 个工作负载在三档 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下共 48 组检查全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, N new, N freed, 0 bad, 0 cyclic}。第二十七轮 68 条差分与 48 组内存、第二十六轮 65 条与 48 组、第二十五轮 44 条与 39 组、第二十四轮 30 条与 33 组、第二十三轮 51 条与 16 组内存检查全部保持通过；\code{scripts/verify.ps1 -NoBuild}（含 \code{man --verify} 与 \code{winshelld --selftest} 6/6）通过。仍保留的边界：空数组字面量 \code{a=()} 的基元数据已支持，显式负下标错误的退出状态与 \code{declare +nt} 组合在目标不存在时的 trace 细节未完全对齐，\code{export -f} 函数导出未实现；均已写入 \code{man} 的 \code{declare}/\code{typeset}/\code{local} 页。
+
+\subsubsection{第二十九轮补齐 declare -a/-A 数组属性、关联数组与局部数组帧恢复}
+
+这一轮把变量表升级为带数组基元标记的模型：每个数组有一个基名标记条目记录数组种类（\code{1} 索引数组、\code{2} 关联数组）与是否显式赋过初值（即使元素为空），元素仍以 \code{base[key]} 条目存储。由此支持 \code{declare}/\code{typeset}/\code{local} 的 \code{-a} 与 \code{-A}：无值声明的空数组打印为 \code{declare -a e} / \code{declare -A m}，赋过 \code{e=()} 后打印为 \code{declare -a e=()}；对已有标量执行 \code{-a}/\code{-A} 会把旧值迁到元素 \code{0}；索引数组与关联数组互转报错并返回 1；\code{+a}/+A 按 bash 规则只拒绝清除对应类型数组的属性、对另一种数组或标量是空操作；\code{declare -ar arr=(x y)} 与 \code{declare -Ar m=([k]=v)} 先写入初值再生效只读。声明内建接收集合字面量参数 \code{declare -a arr=(a b)}、\code{local -A m=([k]=v)}：执行层在保留字面量元素元数据的同时先让声明内建设置属性，再以原有复合赋值路径写入元素，因此 \code{declare -a arr=(...)} 不再静默生成空数组。
+
+关联数组的键按字符串处理：\code{m[foo]=v}、\code{m[\$k]=v}、\code{m['a b']=v}、\code{m[i+1]=v}（字面键 \code{i+1}）均不按算术求值；值支持 \code{m[k]+=v} 追加、\code{m=([k]=v ...)} 与 \code{m+=([k]=v)} 复合赋值、\code{m=} 非追加替换旧键；\code{unset 'm[k]'} 删除单个键并保留数组标记；\code{\$\{m[key]\}}、\code{\$\{\#m[key]\}}、\code{\$\{m[key]:=v\}}、\code{\$\{\#m[@]\}}、\code{\$\{!m[@]\}}、\code{\$\{m[@]\}} 与 nameref 指向关联数组均可用，单引号键不展开、双引号键只展开变量；\code{declare -p} 按 bash 风格打印关联数组 \code{declare -A m=([foo]="bar" ["x y"]="z" )}（键枚举与值展开按字典序而非 bash 内部哈希顺序）；键中包含 \code{]} 时可用 \code{m[\$k]} 展开访问。
+
+局部数组帧也一并补齐：\code{frame_note} 快照局部基名时连同当前可见的全部 \code{base[...]} 元素一起保存，\code{frame_pop} 先清掉函数内新产生的元素再逆序恢复快照，所以 \code{local -a/-A} 遮蔽同名全局数组或全局标量时互不污染，函数内新建的局部数组元素不会泄漏到调用者。
+
+验证方面，新建 71 条对 Git Bash 5.3.15 的差分用例全部通过（71/71），覆盖空数组声明/赋值打印、标量转数组、\code{declare -a/-A arr=(...)}、关联数组空格/点/方括号键、动态键与字面算术形键、追加/替换/删键/整数组 unset、默认赋值、默认值展开、复合字面量动态键与空值、数组类型互转错误、\code{+a/+A} 各组合、\code{-ar/-Ar} 只读初值写入、\code{local -a/-A} 遮蔽与泄漏、nameref 关联数组与索引数组动态下标、子 shell 克隆、空数组 \code{a=()} 基元数据与稀疏数组；20 个工作负载在三档 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下共 60 组检查全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, N new, N freed, 0 bad, 0 cyclic}。第二十八轮 59 条差分与 48 组内存、第二十七轮 68 条与 48 组、第二十六轮 65 条与 48 组、第二十五轮 44 条与 39 组、第二十四轮 30 条与 33 组、第二十三轮 51 条与 16 组内存检查全部保持通过；\code{scripts/verify.ps1 -NoBuild}（含 \code{man --verify} 与 \code{winshelld --selftest} 6/6）通过。剩余边界：关联数组复合字面量只支持 \code{[key]=value} 形式（不含显式键的裸元素按自动数字键处理）；显式负下标字面量错误的退出状态、\code{declare +nt} 在目标不存在时的 trace 细节仍未完全对齐；\code{export -f} 函数导出未实现。均已写入 \code{man} 的 \code{declare}/\code{typeset}/\code{local} 页。
+
+\subsubsection{第三十轮新增 about、fortune 与 cowsay}
+
+这一轮加入 WinShell 自己的元信息命令与两组经典 Unix 小彩蛋，实现集中在新的 \file{src/applets/fun.c}，不触碰原有命令语义。\code{about} 的内建与外部命令数量通过 \code{builtin_count()} 与 \code{applet_table()} 实时统计，与 \code{help} 输出保持一致；平台架构取自 \code{GetNativeSystemInfo()}，其余版本、作者、DOCA 1.0 协议与仓库地址为编译期常量。\code{fortune} 内置 36 条短句，支持 \code{-i 编号} 与 \code{-l}，编号解析严格限制为正整数并检查溢出，随机选择使用系统滴答、进程 ID 与时间混合的种子，不读写文件。\code{cowsay} 支持参数或标准输入、\code{-n} 不折行与 \code{-W 列宽}（1..1000），按 UTF-8 粗略显示宽度折行（CJK 按 2 列、组合记号按 0 列，优先在空格断行，否则在字符边界断行），统一 CRLF/CR 为 LF、展开 TAB、忽略 NUL，并保留显式空行；无参数且标准输入是控制台时输出内置问候语，管道或重定向输入则照常读取。
+
+验证方面，新建 80 条功能/边界用例全部通过，覆盖 \code{about} 全文与 \code{-s/--short/--help/--version/未知参数}、\code{help}/\code{man}/\code{type} 与 \code{man --verify}（156 条 = applet 107 + 内建 48）、\code{fortune} 列表/指定编号/空白与非法参数/随机输出合法性、\code{cowsay} 精确气泡与牛尾、参数并存、拉丁与中文折行还原、窄宽度、\code{-n}、标准输入、CRLF、空输入、TAB、空行、超长单词、\code{--}、选项错误、与 \code{fortune} 的管道组合、重定向与无参数关闭输入。15 个工作负载在三档 \code{WS\_MEMCHECK=1/2/3} 与 \code{WS\_ARC=1} 下共 45 组检查全部为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, N new, N freed, 0 bad, 0 cyclic}；第二十九轮 71 条差分与 60 组内存、以及更早各轮回归全部保持通过，\code{scripts/verify.ps1 -NoBuild} 通过。已知边界：三者不属于 GNU coreutils；\code{fortune} 不支持经典 fortune 的 \code{-a/-o/-s/-n} 数据库筛选项与外部文件；\code{cowsay} 只支持经典小牛与气泡，不支持 \code{-f/-b/-d/-g/-p/-s/-t/-y} 等角色表情选项与 \code{COWPATH} 牛文件；均已在 \code{man about}、\code{man fortune}、\code{man cowsay} 页写明。
 
 % ================================================================ 第 7 章
